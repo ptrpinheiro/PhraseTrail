@@ -1,0 +1,166 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+
+internal sealed class TrayPreferences
+{
+    internal const int MaxPreviewLines = 500;
+    const string MinimumPreviewKey = "preview-minimum";
+    internal const string PinnedScope = "pinned";
+    const string PreviewLinesKey = "preview-lines";
+    const string OrderPrefix = "order:";
+    readonly string path;
+    Dictionary<string, string> choices = new Dictionary<string, string>(StringComparer.Ordinal);
+
+    internal TrayPreferences(string path)
+    {
+        this.path = path;
+        try { choices = Read(); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    internal int PreviewLines
+    {
+        get
+        {
+            int count;
+            return TryPreviewLines(Get(PreviewLinesKey), out count) ? count : MaxPreviewLines;
+        }
+    }
+
+    internal int MinimumPreviewLines
+    {
+        get
+        {
+            int count;
+            return TryPreviewLines(Get(MinimumPreviewKey), out count) ? count : 10;
+        }
+    }
+
+    internal void SetPreviewSize(int minimum, int limit)
+    {
+        if (minimum < 1 || minimum > MaxPreviewLines) throw new ArgumentOutOfRangeException("minimum");
+        if (limit < 1 || limit > MaxPreviewLines) throw new ArgumentOutOfRangeException("limit");
+        Update(updated =>
+        {
+            updated[MinimumPreviewKey] = minimum.ToString(CultureInfo.InvariantCulture);
+            updated[PreviewLinesKey] = limit.ToString(CultureInfo.InvariantCulture);
+        });
+    }
+
+    internal string[] OrderFor(string scope)
+    {
+        return (Get(OrderPrefix + scope) ?? "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+            .Distinct(StringComparer.Ordinal).ToArray();
+    }
+
+    internal int Revision { get; private set; }
+
+    internal bool HasPhraseSettings { get { return choices.Keys.Any(key => key.Length == 44 || key.StartsWith(OrderPrefix, StringComparison.Ordinal)); } }
+
+    internal void RemapPhrases(Dictionary<string, string> remap)
+    {
+        Update(updated =>
+        {
+            // Take the colors from one snapshot so a new key can safely be another sibling's old key.
+            var colors = updated.Where(pair => remap.ContainsKey(pair.Key)).ToArray();
+            foreach (var pair in colors) updated.Remove(pair.Key);
+            foreach (var pair in colors) updated[remap[pair.Key]] = pair.Value;
+            foreach (string scope in updated.Keys.Where(key => key.StartsWith(OrderPrefix, StringComparison.Ordinal)).ToArray())
+                updated[scope] = String.Join(",", updated[scope].Split(',').Select(key =>
+                {
+                    string replacement;
+                    return remap.TryGetValue(key, out replacement) ? replacement : key;
+                }).Distinct(StringComparer.Ordinal));
+        });
+    }
+
+    internal void TogglePin(string key)
+    {
+        var pins = OrderFor(PinnedScope).ToList();
+        if (!pins.Remove(key)) pins.Add(key);
+        SetOrder(PinnedScope, pins);
+    }
+
+    internal void SetOrder(string scope, IEnumerable<string> items)
+    {
+        string value = String.Join(",", items);
+        Set(OrderPrefix + scope, value.Length == 0 ? null : value);
+    }
+
+    internal string Get(string key)
+    {
+        string choice;
+        return choices.TryGetValue(key, out choice) ? choice : null;
+    }
+
+    internal void Set(string key, string choice)
+    {
+        Update(updated =>
+        {
+            if (choice == null) updated.Remove(key);
+            else updated[key] = choice;
+        });
+    }
+
+    void Update(Action<Dictionary<string, string>> change)
+    {
+        // Read again before saving so a temporary startup read failure cannot erase saved choices.
+        var updated = Read();
+        change(updated);
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllLines(temporary, updated.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => pair.Key + "\t" + pair.Value));
+            if (File.Exists(path)) File.Replace(temporary, path, null);
+            else File.Move(temporary, path);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        choices = updated;
+        Revision++;
+    }
+
+    Dictionary<string, string> Read()
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            foreach (string line in File.ReadLines(path))
+            {
+                string[] fields = line.Split('\t');
+                if (fields.Length == 2 && ValidSetting(fields[0], fields[1])) result[fields[0]] = fields[1];
+            }
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        return result;
+    }
+
+    static bool ValidSetting(string key, string value)
+    {
+        int count;
+        if (key == PreviewLinesKey || key == MinimumPreviewKey) return TryPreviewLines(value, out count);
+        if (key.StartsWith(OrderPrefix, StringComparison.Ordinal))
+        {
+            string scope = key.Substring(OrderPrefix.Length);
+            return (scope == PinnedScope || IsFolderKey(scope) ||
+                (scope.Length == 52 && scope.StartsWith("library:", StringComparison.Ordinal))) &&
+                value.Split(',').All(item => item.Length == 44 || IsFolderKey(item) || PickerRow.IsSeparatorKey(item));
+        }
+        if (key.Length == 44) return value == PhraseColors.FolderColor || PhraseColors.NamedIndex(value) >= 0;
+        return IsFolderKey(key) && PhraseColors.NamedIndex(value) >= 0;
+    }
+
+    static bool IsFolderKey(string key) { return key.Length == 51 && key.StartsWith("folder:", StringComparison.Ordinal); }
+
+    static bool TryPreviewLines(string value, out int count)
+    {
+        return Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out count) &&
+            count >= 1 && count <= MaxPreviewLines;
+    }
+}
