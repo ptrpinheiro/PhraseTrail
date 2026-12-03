@@ -22,17 +22,19 @@ internal static class TrayProgram
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        bool fromStartup = args.Length == 1 && args[0] == PickerStartup.Argument;
         bool first;
         using (var instance = new Mutex(true, @"Local\EspansoPhrasePicker", out first))
         {
             if (!first)
             {
-                MessageBox.Show("The picker is running in the notification area.", Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (!fromStartup)
+                    MessageBox.Show("The picker is running in the notification area.", Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             try
             {
-                string folder = args.Length == 0 ? DefaultFolder() : Path.GetFullPath(args[0]);
+                string folder = args.Length == 0 || fromStartup ? DefaultFolder() : Path.GetFullPath(args[0]);
                 using (var app = new TrayContext(folder))
                     Application.Run(app);
             }
@@ -70,19 +72,21 @@ internal sealed class TrayContext : ApplicationContext
     readonly PickerForm picker;
     readonly CatalogSession catalog;
     readonly PickerHotkey shortcut;
-    readonly Icon icon;
+    readonly Icon icon, trayIcon;
     PasteTarget menuTarget;
     bool showingDialog;
 
     internal TrayContext(string folder)
     {
         dispatcher.CreateControl();
-        icon = CreateIcon();
+        using (var artwork = typeof(TrayProgram).Assembly.GetManifestResourceStream("PhraseTrail.ico"))
+            icon = artwork == null ? (Icon)SystemIcons.Application.Clone() : new Icon(artwork);
+        trayIcon = new Icon(icon, SystemInformation.SmallIconSize);
         colors = new PhraseColors(preferences);
         catalog = new CatalogSession(folder);
-        picker = new PickerForm(catalog, colors, preferences, actions, ChooseFolder, OpenTextEditor);
-        shortcut = new PickerHotkey(ShowPicker);
-        menu = new TrayBrowseMenu(colors, preferences, SaveMenuLayout, shortcut.Registered, OpenSearchFromMenu,
+        picker = new PickerForm(catalog, colors, preferences, actions, ChooseFolder, OpenTextEditor) { Icon = icon };
+        shortcut = new PickerHotkey(ShowPicker, preferences.Shortcut);
+        menu = new TrayBrowseMenu(colors, preferences, SaveMenuLayout, OpenSearchFromMenu,
             () => dispatcher.BeginInvoke((Action)ChooseFolder), catalog.Reload, RequestExit, UseFromMenu,
             (phrase, choice) => SaveColor(() => colors.Set(phrase, choice)),
             (category, choice) => SaveColor(() => colors.Set(category, choice)), OpenYaml, OpenTextEditor,
@@ -94,7 +98,9 @@ internal sealed class TrayContext : ApplicationContext
             {
                 var target = menuTarget;
                 dispatcher.BeginInvoke((Action)(() => picker.OpenFolderSearch(folderToSearch, target)));
-            });
+            }, () => dispatcher.BeginInvoke((Action)ConfigureSettings),
+            () => dispatcher.BeginInvoke((Action)OpenHelp));
+        UpdateMenuShortcut();
         menu.Opening += (sender, args) =>
         {
             if (actions.Busy || showingDialog) { args.Cancel = true; return; }
@@ -103,7 +109,7 @@ internal sealed class TrayContext : ApplicationContext
                 ? "No phrases in the match folder" : "Could not load the match folder");
             menu.Prepare(catalog.Current, message);
         };
-        tray = new NotifyIcon { Icon = icon, Text = TrayBuild.Tooltip, ContextMenuStrip = menu, Visible = true };
+        tray = new NotifyIcon { Icon = trayIcon, Text = TrayBuild.Tooltip, ContextMenuStrip = menu, Visible = true };
         tray.MouseClick += (sender, args) => { if (args.Button == MouseButtons.Left) ShowPicker(); };
         catalog.Start();
     }
@@ -237,6 +243,29 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
+    void ConfigureSettings()
+    {
+        if (showingDialog || actions.Busy) return;
+        using (var settings = new TraySettingsForm(new PickerStartup(Application.ExecutablePath), shortcut, combination =>
+        {
+            if (!shortcut.TryChange(combination, () => preferences.SetShortcut(combination))) return false;
+            UpdateMenuShortcut();
+            return true;
+        }))
+            ShowDialog(settings);
+    }
+
+    void UpdateMenuShortcut()
+    {
+        menu.SetShortcutHint(shortcut.Registered ? PickerHotkey.Display(shortcut.Combination) : "");
+    }
+
+    void OpenHelp()
+    {
+        if (showingDialog || actions.Busy) return;
+        using (var help = new TrayHelpForm(shortcut)) ShowDialog(help);
+    }
+
     DialogResult ShowDialog(Form dialog)
     {
         showingDialog = true;
@@ -260,24 +289,6 @@ internal sealed class TrayContext : ApplicationContext
         if (!dispatcher.IsDisposed) tray.ShowBalloonTip(3000, TrayProgram.Name, message, kind);
     }
 
-    static Icon CreateIcon()
-    {
-        using (var bitmap = new Bitmap(32, 32))
-        using (var graphic = Graphics.FromImage(bitmap))
-        using (var background = new SolidBrush(Color.FromArgb(25, 100, 132)))
-        {
-            graphic.FillRectangle(background, 2, 2, 28, 26);
-            graphic.FillPolygon(background, new[] { new Point(7, 27), new Point(7, 32), new Point(13, 27) });
-            graphic.FillRectangle(Brushes.White, 8, 9, 16, 3);
-            graphic.FillRectangle(Brushes.White, 8, 16, 12, 3);
-            var native = bitmap.GetHicon();
-            try { using (var wrapper = Icon.FromHandle(native)) return (Icon)wrapper.Clone(); }
-            finally { DestroyIcon(native); }
-        }
-    }
-
-    [DllImport("user32")] static extern bool DestroyIcon(IntPtr iconHandle);
-
     protected override void Dispose(bool disposing)
     {
         if (disposing)
@@ -293,35 +304,9 @@ internal sealed class TrayContext : ApplicationContext
             colors.Dispose();
             dispatcher.Dispose();
             windows.Dispose();
+            trayIcon.Dispose();
             icon.Dispose();
         }
         base.Dispose(disposing);
-    }
-}
-
-internal sealed class PickerHotkey : NativeWindow, IDisposable
-{
-    [DllImport("user32")] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
-    [DllImport("user32")] static extern bool UnregisterHotKey(IntPtr window, int id);
-    readonly Action open;
-    internal readonly bool Registered;
-
-    internal PickerHotkey(Action open)
-    {
-        this.open = open;
-        CreateHandle(new CreateParams());
-        Registered = RegisterHotKey(Handle, 1, 0x4003, 0x20); // No repeat, Ctrl+Alt+Space
-    }
-
-    protected override void WndProc(ref Message message)
-    {
-        if (message.Msg == 0x312 && message.WParam.ToInt32() == 1) open();
-        base.WndProc(ref message);
-    }
-
-    public void Dispose()
-    {
-        if (Registered) UnregisterHotKey(Handle, 1);
-        DestroyHandle();
     }
 }

@@ -26,15 +26,16 @@ internal sealed class PickerRow
     internal PickerRow(CatalogFolder folder) { Folder = folder; }
     internal PickerRow(MatchPhrase phrase) { Phrase = phrase; }
     internal string Key { get { return separatorKey ?? (Folder == null ? Phrase.ColorKey : Folder.ColorKey); } }
-    internal string Name { get { return IsSeparator ? "Separator" : Folder == null ? Phrase.Label : Folder.Name; } }
+    internal string Name { get { return IsSeparator ? "" : Folder == null ? Phrase.Label : Folder.Name; } }
 
-    internal static List<PickerRow> PinnedRows(Catalog snapshot, string[] keys, string query)
+    internal static List<PickerRow> PinnedRows(Catalog snapshot, string[] keys, string query, Func<CatalogFolder, string> renamedPath = null)
     {
         var pinnedKeys = new HashSet<string>(keys, StringComparer.Ordinal);
         var entries = new Dictionary<string, PickerRow>(StringComparer.Ordinal);
         var words = query.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
         foreach (var phrase in snapshot.Phrases)
-            if (pinnedKeys.Contains(phrase.ColorKey) && phrase.Matches(words)) entries[phrase.ColorKey] = new PickerRow(phrase);
+            if (pinnedKeys.Contains(phrase.ColorKey) && phrase.Matches(words, renamedPath == null ? "" : renamedPath(phrase.Category)))
+                entries[phrase.ColorKey] = new PickerRow(phrase);
         foreach (string key in keys)
         {
             if (words.Length == 0 && IsSeparatorKey(key) && key.StartsWith("separator:" + snapshot.LibraryKey + ":", StringComparison.Ordinal))
@@ -43,9 +44,10 @@ internal sealed class PickerRow
                 continue;
             }
             CatalogFolder folder;
-            if (snapshot.FoldersByKey.TryGetValue(key, out folder) &&
-                words.All(word => folder.Path.IndexOf(word, StringComparison.CurrentCultureIgnoreCase) >= 0))
-                entries[key] = new PickerRow(folder);
+            if (!snapshot.FoldersByKey.TryGetValue(key, out folder)) continue;
+            string name = renamedPath == null ? "" : renamedPath(folder);
+            if (words.All(word => folder.Path.IndexOf(word, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+                name.IndexOf(word, StringComparison.CurrentCultureIgnoreCase) >= 0)) entries[key] = new PickerRow(folder);
         }
         return keys.Where(entries.ContainsKey).Select(key => entries[key]).ToList();
     }

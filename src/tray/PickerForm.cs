@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -46,6 +47,7 @@ internal sealed class PickerForm : Form
 
     readonly List<ViewState> history = new List<ViewState>();
     string historyLibrary;
+    string renameSelection, renamedScopePath;
     CatalogFolder breadcrumbFolder;
     bool breadcrumbPinned;
     Catalog catalog;
@@ -129,21 +131,23 @@ internal sealed class PickerForm : Form
             if (row == null) { e.Item = new ListViewItem(new[] { "", "" }); return; }
             if (row.IsSeparator)
             {
-                e.Item = new ListViewItem(new[] { "────  Separator  ────", "" }) { ForeColor = SystemColors.GrayText };
+                e.Item = new ListViewItem(new[] { "────────────────────────", "" }) { ForeColor = SystemColors.GrayText };
                 return;
             }
             string star = !showingPinned && pinKeys.Contains(row.Key) ? "★  " : "";
             if (row.Folder != null)
             {
-                string parent = showingPinned ? row.Folder.Parent.ShortPath : "";
-                e.Item = new ListViewItem(new[] { "›  " + star + row.Folder.Name, parent }, colors.IndexFor(row.Folder)) { ToolTipText = DisplayPath(row.Folder.Path) };
+                string parent = showingPinned ? DisplayPath(row.Folder.Parent, true) : "";
+                e.Item = new ListViewItem(new[] { "›  " + star + preferences.FolderName(row.Folder), parent }, colors.IndexFor(row.Folder)) {
+                    ToolTipText = DisplayPath(row.Folder)
+                };
                 return;
             }
 
             var phrase = row.Phrase;
-            string folder = searching || showingPinned ? phrase.Category.ShortPath : "";
+            string folder = searching || showingPinned ? DisplayPath(phrase.Category, true) : "";
             e.Item = new ListViewItem(new[] { star + phrase.Label, folder }, colors.IndexFor(phrase)) {
-                ToolTipText = DisplayPath(phrase.Folder),
+                ToolTipText = DisplayPath(phrase.Category),
                 ForeColor = phrase.Unavailable == null ? SystemColors.WindowText : SystemColors.GrayText
             };
         };
@@ -264,6 +268,8 @@ internal sealed class PickerForm : Form
         var pasteItem = new ToolStripMenuItem("Paste at cursor", null, async (s, e) => await UsePhrase(true));
         var copyItem = new ToolStripMenuItem("Copy to clipboard", null, async (s, e) => await UsePhrase(false));
         var editItem = new ToolStripMenuItem("Edit text…", null, (s, e) => edit.PerformClick());
+        var rename = new ToolStripMenuItem("Rename…", null, async (s, e) => await RenameSelected()) { ShortcutKeyDisplayString = "F2" };
+        var explorer = new ToolStripMenuItem("Open in File Explorer", null, (s, e) => OpenInExplorer());
         var phraseSeparator = new ToolStripSeparator();
         var move = new ToolStripMenuItem("Move");
         var first = new ToolStripMenuItem("Move to top", null, (s, e) => MoveRow(SelectedIndex, 0));
@@ -277,7 +283,8 @@ internal sealed class PickerForm : Form
         var separatorItem = new ToolStripMenuItem("Add separator below", null, (s, e) => ChangeSeparator());
         pinItem.Click += async (s, e) => await TogglePin();
         move.DropDownItems.AddRange(new ToolStripItem[] { first, earlier, later, last });
-        itemMenu.Items.AddRange(new ToolStripItem[] { searchFolder, pasteItem, copyItem, editItem, phraseSeparator, pinItem, containing, separatorItem, move });
+        itemMenu.Items.AddRange(new ToolStripItem[] { searchFolder, pasteItem, copyItem, editItem, phraseSeparator,
+            pinItem, containing, rename, explorer, separatorItem, move });
         itemMenu.Opening += (s, e) =>
         {
             var row = Selected;
@@ -290,6 +297,8 @@ internal sealed class PickerForm : Form
             move.Enabled = CanReorder;
             containing.Visible = row.Phrase != null;
             pinItem.Visible = !row.IsSeparator;
+            rename.Visible = explorer.Visible = !row.IsSeparator;
+            rename.Enabled = !session.Loading && (row.Folder != null || row.Phrase != null && row.Phrase.RenameSource != null);
             separatorItem.Enabled = !searching;
             separatorItem.Text = row.IsSeparator ? "Remove separator" : "Add separator below";
             pinItem.Text = pinKeys.Contains(row.Key) ? "Unpin" : "Pin";
@@ -297,6 +306,95 @@ internal sealed class PickerForm : Form
             last.Enabled = later.Enabled = CanReorder && SelectedIndex < rows.Count - 1;
         };
         results.ContextMenuStrip = itemMenu;
+    }
+
+    void OpenInExplorer()
+    {
+        var row = Selected;
+        if (row == null || row.IsSeparator || filtering || applying) return;
+        try { LibraryLocations.ExplorerLocation(session.DirectoryPath, catalog, row).OpenInExplorer(); }
+        catch (IOException error) { status.Text = error.Message; }
+        catch (Win32Exception error) { status.Text = "Could not open File Explorer. " + error.Message; }
+    }
+
+    async Task RenameSelected()
+    {
+        var row = Selected;
+        if (row == null || row.IsSeparator || filtering || applying || session.Loading) return;
+        if (row.Phrase != null && row.Phrase.RenameSource == null)
+        {
+            status.Text = "Rename this phrase in its source YAML.";
+            return;
+        }
+        var snapshot = catalog;
+        string root = session.DirectoryPath;
+        var source = row.Folder == null ? null : LibraryLocations.BackingEntry(root, snapshot, row.Folder);
+        string kind = row.Phrase != null ? "phrase" : source != null && source.IsFile ? "YAML file" : "folder";
+        string currentName = row.Folder == null || source != null ? row.Name : preferences.FolderName(row.Folder);
+        bool displayNameChanged = false;
+        applying = true;
+        SetActions();
+        try
+        {
+            using (var dialog = new RenameEntryForm(kind, currentName, name =>
+            {
+                if (session.Current != snapshot || session.Loading)
+                    throw new InvalidOperationException("The library changed. Close this dialog and try again.");
+                if (row.Phrase != null)
+                {
+                    renameSelection = row.Phrase.RenameSource.Rename(name, preferences);
+                    var phraseKeys = new Dictionary<string, string> { { row.Key, renameSelection } };
+                    foreach (var view in history) RemapViewKeys(view, phraseKeys);
+                    return;
+                }
+                if (row.Folder.Parent.Children.Values.Any(sibling => sibling != row.Folder &&
+                    (StringComparer.CurrentCultureIgnoreCase.Equals(preferences.FolderName(sibling), name) ||
+                    source != null && StringComparer.CurrentCultureIgnoreCase.Equals(sibling.Name, name))))
+                    throw new InvalidOperationException("A folder with that name already exists here.");
+                if (source == null)
+                {
+                    preferences.SetFolderName(row.Folder, name);
+                    displayNameChanged = true;
+                    return;
+                }
+
+                var remap = LibraryLocations.Rename(root, snapshot, row.Folder, source, name, preferences);
+                renameSelection = remap[row.Key];
+                string newPath = Path.Combine(row.Folder.Parent.Path, name);
+                string oldPath = row.Folder.Path;
+                renamedScopePath = RelocatePath(scope.Path, oldPath, newPath);
+                foreach (var view in history)
+                {
+                    view.FolderPath = RelocatePath(view.FolderPath, oldPath, newPath);
+                    RemapViewKeys(view, remap);
+                }
+            }))
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+            if (displayNameChanged)
+            {
+                breadcrumbFolder = null;
+                await Filter(row.Key);
+            }
+            else if (renameSelection != null) session.Reload();
+        }
+        finally
+        {
+            applying = false;
+            SetActions();
+        }
+    }
+
+    static void RemapViewKeys(ViewState view, Dictionary<string, string> remap)
+    {
+        string key;
+        if (remap.TryGetValue(view.SelectedKey, out key)) view.SelectedKey = key;
+        if (remap.TryGetValue(view.TopKey, out key)) view.TopKey = key;
+    }
+
+    static string RelocatePath(string path, string oldPath, string newPath)
+    {
+        return LibraryLocations.AtOrBelow(path, oldPath) ? newPath + path.Substring(oldPath.Length) : path;
     }
 
     bool CanReorder { get { return !filtering && !searching && !applying && rows.Count > 1; } }
@@ -405,20 +503,31 @@ internal sealed class PickerForm : Form
             bool sameLibrary = String.Equals(historyLibrary, session.DirectoryPath, StringComparison.OrdinalIgnoreCase);
             if (!sameLibrary) history.Clear();
             historyLibrary = session.DirectoryPath;
-            string path = sameLibrary && scope != null ? scope.Path : "";
+            string path = sameLibrary && scope != null ? renamedScopePath ?? scope.Path : "";
+            string selectedKey = sameLibrary ? renameSelection : null;
+            renamedScopePath = renameSelection = null;
             catalog = session.Current;
             scope = ResolveFolder(path);
             issues.Visible = catalog.Issues.Count != 0;
             tips.SetToolTip(status, session.DirectoryPath);
-            await Filter();
+            await Filter(selectedKey);
         }
         else if (filtering || settingsRevision != preferences.Revision) await Filter();
         else UpdateSelection();
     }
 
-    static string DisplayPath(string path)
+    string DisplayPath(CatalogFolder folder, bool shortPath = false)
     {
-        return path.Length == 0 ? "Library" : path.Replace(Path.DirectorySeparatorChar.ToString(), " › ");
+        var names = new Stack<string>();
+        bool renamed = false;
+        for (var parent = folder; parent.Parent != null; parent = parent.Parent)
+        {
+            string name = preferences.FolderName(parent);
+            renamed |= name != parent.Name;
+            names.Push(name);
+        }
+        if (shortPath && !renamed) return folder.ShortPath;
+        return names.Count == 0 ? "Library" : String.Join(" › ", names);
     }
 
     CatalogFolder ResolveFolder(string path)
@@ -486,7 +595,7 @@ internal sealed class PickerForm : Form
         if (showingPinned || scope == null) { location.Text = showingPinned ? "Pinned" : "Library"; location.Links.Clear(); return; }
         var trail = new Stack<CatalogFolder>();
         for (var folder = scope; folder != null; folder = folder.Parent) trail.Push(folder);
-        var names = trail.Select(folder => folder.Parent == null ? "Library" : folder.Name).ToArray();
+        var names = trail.Select(folder => folder.Parent == null ? "Library" : preferences.FolderName(folder)).ToArray();
         location.Text = String.Join(" › ", names);
         location.Links.Clear();
         int start = 0, index = 0;
@@ -555,14 +664,16 @@ internal sealed class PickerForm : Form
 
         settingsRevision = preferences.Revision;
         var pinnedOrder = preferences.OrderFor(TrayPreferences.PinnedScope);
+        Func<CatalogFolder, string> renamedPath = hasQuery && preferences.HasFolderNames ? (Func<CatalogFolder, string>)(item => DisplayPath(item)) : null;
         List<PickerRow> next;
         if (showingPinned)
         {
-            next = PickerRow.PinnedRows(snapshot, pinnedOrder, query);
+            next = PickerRow.PinnedRows(snapshot, pinnedOrder, query, renamedPath);
         }
         else if (hasQuery)
         {
-            var matches = await Task.Run(() => snapshot.Search(folder.Path, query));
+            Func<MatchPhrase, string> names = renamedPath == null ? null : (Func<MatchPhrase, string>)(phrase => renamedPath(phrase.Category));
+            var matches = await Task.Run(() => snapshot.Search(folder.Path, query, names));
             next = matches.Select(phrase => new PickerRow(phrase)).ToList();
         }
         else
@@ -615,7 +726,7 @@ internal sealed class PickerForm : Form
         if (preview.Text != text) preview.Text = text;
 
         UpdateBreadcrumbs();
-        tips.SetToolTip(location, showingPinned || scope == null ? null : DisplayPath(scope.Path));
+        tips.SetToolTip(location, showingPinned || scope == null ? null : DisplayPath(scope));
         if (session.Loading && session.Current.Phrases.Count == 0)
             status.Text = "Loading phrases…";
         else if (session.Current.Phrases.Count == 0 && session.Current.Issues.Count != 0)
@@ -730,6 +841,11 @@ internal sealed class PickerForm : Form
             return true;
         }
         if (keys == (Keys.Control | Keys.F)) { search.Focus(); search.SelectAll(); return true; }
+        if (keys == Keys.F2 && results.Focused)
+        {
+            BeginInvoke((Action)(async () => await RenameSelected()));
+            return true;
+        }
         if (keys == Keys.Down && search.Focused && rows.Count > 0) { results.Focus(); return true; }
         if (keys == Keys.Escape && !applying) { Hide(); return true; }
         if (keys == Keys.F5) { BeginInvoke((Action)session.Reload); return true; }

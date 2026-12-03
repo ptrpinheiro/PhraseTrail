@@ -1,0 +1,156 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Security;
+using System.Windows.Forms;
+
+internal sealed class TraySettingsForm : Form
+{
+    readonly CheckBox startup = new CheckBox { Text = "Start PhraseTrail when I sign in to Windows", AutoSize = true };
+    readonly CheckBox ctrl = new CheckBox { Text = "Ctrl", AutoSize = true };
+    readonly CheckBox alt = new CheckBox { Text = "Alt", AutoSize = true };
+    readonly CheckBox shift = new CheckBox { Text = "Shift", AutoSize = true };
+    readonly ComboBox key = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FormattingEnabled = true,
+        Width = 104, AccessibleName = "Shortcut key" };
+    readonly Label startupStatus = new Label { AutoSize = true, MaximumSize = new Size(424, 0), Visible = false };
+    readonly Label shortcutStatus = new Label { AutoSize = true, MaximumSize = new Size(424, 0) };
+    readonly Button apply = new Button { Text = "Apply shortcut", AutoSize = true };
+
+    internal TraySettingsForm(PickerStartup windowsStartup, PickerHotkey shortcut, Func<Keys, bool> changeShortcut)
+    {
+        Text = "PhraseTrail settings";
+        Font = SystemFonts.MessageBoxFont;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96, 96);
+        StartPosition = FormStartPosition.CenterScreen;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        ShowInTaskbar = false;
+        MaximizeBox = MinimizeBox = false;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(12),
+            MinimumSize = new Size(460, 0), ColumnCount = 1 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+        var startupLayout = AddSection(layout, "Windows startup");
+        startupLayout.Controls.Add(startup);
+        startupLayout.Controls.Add(startupStatus);
+        ReadStartup(windowsStartup);
+
+        var shortcutLayout = AddSection(layout, "Keyboard shortcut");
+        var combination = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+        combination.Controls.AddRange(new Control[] { ctrl, alt, shift, key });
+        shortcutLayout.Controls.Add(combination);
+        key.Format += (sender, args) => args.Value = PickerHotkey.Display((Keys)args.ListItem);
+        foreach (var choice in PickerHotkey.PrimaryKeys) key.Items.Add(choice);
+
+        var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+        var reset = new Button { Text = "Use default", AutoSize = true };
+        buttons.Controls.AddRange(new Control[] { apply, reset });
+        shortcutLayout.Controls.Add(buttons);
+        shortcutLayout.Controls.Add(shortcutStatus);
+        SetCombination(shortcut.Combination);
+        UpdateShortcutStatus(shortcut);
+        foreach (var modifier in new[] { ctrl, alt, shift })
+            modifier.CheckedChanged += (sender, args) => UpdateShortcutStatus(shortcut);
+        key.SelectedIndexChanged += (sender, args) => UpdateShortcutStatus(shortcut);
+        reset.Click += (sender, args) => SetCombination(PickerHotkey.Default);
+        apply.Click += (sender, args) => ApplyShortcut(shortcut, changeShortcut);
+
+        var close = new Button { Text = "Close", DialogResult = DialogResult.Cancel, Anchor = AnchorStyles.Right };
+        layout.Controls.Add(close);
+        Controls.Add(layout);
+        CancelButton = close;
+        ActiveControl = startup.Enabled ? (Control)startup : key;
+    }
+
+    static FlowLayoutPanel AddSection(TableLayoutPanel layout, string title)
+    {
+        var group = new GroupBox { Text = title, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Fill, Padding = new Padding(9) };
+        var content = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+        group.Controls.Add(content);
+        layout.Controls.Add(group);
+        return content;
+    }
+
+    void ReadStartup(PickerStartup windowsStartup)
+    {
+        try { startup.Checked = windowsStartup.IsRegistered(); }
+        catch (IOException) { StartupUnavailable(); }
+        catch (UnauthorizedAccessException) { StartupUnavailable(); }
+        catch (SecurityException) { StartupUnavailable(); }
+        startup.Click += (sender, args) =>
+        {
+            try
+            {
+                windowsStartup.SetRegistered(startup.Checked);
+                startupStatus.Visible = false;
+            }
+            catch (IOException error) { StartupSaveFailed(error.Message); }
+            catch (UnauthorizedAccessException) { StartupSaveFailed("Windows denied access to the startup setting."); }
+            catch (SecurityException) { StartupSaveFailed("Windows denied access to the startup setting."); }
+        };
+    }
+
+    void StartupUnavailable()
+    {
+        startup.Enabled = false;
+        startupStatus.Text = "Could not read the Windows startup setting.";
+        startupStatus.Visible = true;
+    }
+
+    void StartupSaveFailed(string message)
+    {
+        startup.Checked = !startup.Checked;
+        startupStatus.Text = message;
+        startupStatus.Visible = true;
+    }
+
+    Keys Combination
+    {
+        get
+        {
+            var combination = key.SelectedItem is Keys ? (Keys)key.SelectedItem : Keys.None;
+            if (ctrl.Checked) combination |= Keys.Control;
+            if (alt.Checked) combination |= Keys.Alt;
+            if (shift.Checked) combination |= Keys.Shift;
+            return combination;
+        }
+    }
+
+    void SetCombination(Keys combination)
+    {
+        ctrl.Checked = (combination & Keys.Control) != 0;
+        alt.Checked = (combination & Keys.Alt) != 0;
+        shift.Checked = (combination & Keys.Shift) != 0;
+        key.SelectedItem = combination & Keys.KeyCode;
+    }
+
+    void UpdateShortcutStatus(PickerHotkey shortcut)
+    {
+        apply.Enabled = PickerHotkey.IsValid(Combination);
+        if (apply.Enabled) ShowShortcutStatus(shortcut);
+        else shortcutStatus.Text = "Select at least one modifier and a key.";
+    }
+
+    void ShowShortcutStatus(PickerHotkey shortcut)
+    {
+        string combination = PickerHotkey.Display(shortcut.Combination);
+        shortcutStatus.Text = shortcut.Registered ? "Current shortcut: " + combination
+            : combination + " is unavailable. Try another shortcut.";
+    }
+
+    void ApplyShortcut(PickerHotkey shortcut, Func<Keys, bool> changeShortcut)
+    {
+        string requested = PickerHotkey.Display(Combination);
+        try
+        {
+            if (changeShortcut(Combination)) ShowShortcutStatus(shortcut);
+            else shortcutStatus.Text = requested + " is in use or reserved by Windows. Try another shortcut.";
+        }
+        catch (IOException) { shortcutStatus.Text = "Could not save the shortcut. Try again."; }
+        catch (UnauthorizedAccessException) { shortcutStatus.Text = "Could not write to the PhraseTrail settings."; }
+    }
+}

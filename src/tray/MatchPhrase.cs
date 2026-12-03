@@ -31,20 +31,22 @@ internal sealed class MatchPhrase
     };
 
     internal string Label, File, SourcePath, Folder, PickerColor, ColorKey, Template, Html, Unavailable;
-    internal int SourceLine;
-    internal PhraseSource EditableSource;
+    internal int SourceLine, SourceIndex;
+    internal PhraseSource EditableSource, RenameSource;
     internal CatalogFolder Category;
     internal string[] Keywords;
     internal bool Interpolate;
     internal readonly List<PhraseField> Fields = new List<PhraseField>();
     readonly Dictionary<string, string> dates = new Dictionary<string, string>(StringComparer.Ordinal);
 
-    internal bool Matches(string[] words)
+    internal bool Matches(string[] words, string additionalKeyword = "")
     {
         var compare = CultureInfo.CurrentCulture.CompareInfo;
         foreach (string word in words)
         {
-            bool found = false;
+            bool found = additionalKeyword.Length != 0 &&
+                compare.IndexOf(additionalKeyword, word, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace) >= 0;
+            if (found) continue;
             foreach (string value in Keywords)
             {
                 if (compare.IndexOf(value, word, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace) < 0) continue;

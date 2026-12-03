@@ -46,6 +46,7 @@ $buildInfo = Join-Path $build "TrayBuildDate.$PID.cs"
 try {
     Set-Content -LiteralPath $buildInfo -Encoding UTF8 -Value ('[assembly: System.Reflection.AssemblyMetadata("BuildDate", "{0}")]' -f $buildDate)
     & $compiler /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll "/r:$parser" `
-        "/win32manifest:$PSScriptRoot\Tray.manifest" "/out:$output\PhraseTrail.exe" $sources $buildInfo
+        "/win32manifest:$PSScriptRoot\Tray.manifest" "/win32icon:$PSScriptRoot\PhraseTrail.ico" `
+        "/resource:$PSScriptRoot\PhraseTrail.ico,PhraseTrail.ico" "/out:$output\PhraseTrail.exe" $sources $buildInfo
 } finally { Remove-Item -LiteralPath $buildInfo -ErrorAction SilentlyContinue }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

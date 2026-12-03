@@ -13,6 +13,7 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
     HashSet<string> pinKeys;
     int settingsRevision;
     readonly ToolStripItem[] commands;
+    readonly ToolStripMenuItem find;
     readonly Action<MatchPhrase, bool> choose;
     readonly Action<MatchPhrase, string> setColor;
     readonly Action<CatalogFolder, string> setFolderColor;
@@ -30,10 +31,11 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
     string emptyMessage;
     int libraryItems, pinnedItems;
 
-    internal TrayBrowseMenu(PhraseColors colors, TrayPreferences preferences, Action<Action> saveLayout, bool hasShortcut, Action search, Action changeFolder,
+    internal TrayBrowseMenu(PhraseColors colors, TrayPreferences preferences, Action<Action> saveLayout, Action search, Action changeFolder,
         Action reload, Action exit, Action<MatchPhrase, bool> choose, Action<MatchPhrase, string> setColor,
         Action<CatalogFolder, string> setFolderColor, Action<MatchPhrase> openYaml, Action<MatchPhrase, int> editText,
-        Action configurePreview, Action<MatchPhrase> openContainingFolder, Action<CatalogFolder> openFolderSearch)
+        Action configurePreview, Action<MatchPhrase> openContainingFolder, Action<CatalogFolder> openFolderSearch,
+        Action configureSettings, Action showHelp)
     {
         this.colors = colors;
         this.preferences = preferences;
@@ -51,15 +53,21 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
             if (e.CloseReason == ToolStripDropDownCloseReason.Keyboard && resume != null) resume();
         };
         this.editText = editText;
-        var find = new ToolStripMenuItem("Open PhraseTrail…", null, (sender, args) => search());
-        if (hasShortcut) find.ShortcutKeyDisplayString = "Ctrl+Alt+Space";
+        find = new ToolStripMenuItem("Open PhraseTrail…", null, (sender, args) => search());
         commands = new ToolStripItem[] { new ToolStripSeparator(), find,
             new ToolStripMenuItem("Match folder…", null, (sender, args) => changeFolder()),
             new ToolStripMenuItem("Preview size…", null, (sender, args) => configurePreview()),
             new ToolStripMenuItem("Reload", null, (sender, args) => reload()),
+            new ToolStripMenuItem("Settings…", null, (sender, args) => configureSettings()),
+            new ToolStripMenuItem("Help…", null, (sender, args) => showHelp()),
             new ToolStripMenuItem("Exit", null, (sender, args) => exit()) };
         Items.AddRange(commands);
         hoverPreview = new TrayHoverPreview(this, preferences);
+    }
+
+    internal void SetShortcutHint(string shortcut)
+    {
+        find.ShortcutKeyDisplayString = shortcut;
     }
 
     internal void Prepare(Catalog current, string message)

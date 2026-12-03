@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal static class TrayTests
 {
@@ -109,8 +110,10 @@ matches:
             Require(duplicates.Select(phrase => phrase.ColorKey).Distinct().Count() == duplicates.Length,
                 "Same-label phrases have distinct color keys");
             CheckMenu(catalog, first, second, root);
+            CheckSettings(root);
             CheckPreview();
             CheckSave(root);
+            CheckRename(root);
             CheckPicker(root);
             var empty = new Dictionary<string, string>();
             var now = new DateTime(2026, 1, 2, 21, 34, 56);
@@ -138,7 +141,7 @@ matches:
             int start = Int32.Parse(format.Groups[1].Value), end = Int32.Parse(format.Groups[2].Value);
             Require(Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(formatted), start, end - start) == rich.Html,
                 "HTML clipboard offsets must count UTF-8 bytes");
-            Console.WriteLine("Passed PhraseTrail regression tests, including seven-level menu restoration, scoped search, colliding pins, breadcrumbs, and Back history.");
+            Console.WriteLine("Passed PhraseTrail regression tests, including entry renames, Explorer locations, startup registration, shortcut changes, and navigation.");
             foreach (string directory in args)
             {
                 var real = Catalog.Load(directory);
@@ -172,7 +175,7 @@ matches:
         MatchPhrase selected = null;
         MatchPhrase opened = null;
         MatchPhrase edited = null;
-        bool paste = false;
+        bool paste = false, settingsOpened = false, helpOpened = false;
         Action noop = () => { };
         string settings = Path.Combine(root, "colors.txt");
         string yaml = Path.Combine(root, "flat.yml");
@@ -187,12 +190,18 @@ matches:
         }
         finally { File.Delete(legacyPath); }
         using (var colors = new PhraseColors(preferences))
-        using (var menu = new TrayBrowseMenu(colors, preferences, save => save(), true, noop, noop, noop, noop,
+        using (var menu = new TrayBrowseMenu(colors, preferences, save => save(), noop, noop, noop, noop,
             (phrase, insert) => { selected = phrase; paste = insert; }, colors.Set, colors.Set,
             phrase => opened = phrase, (phrase, caret) => edited = phrase,
-            () => preferences.SetPreviewSize(17, 12), phrase => opened = phrase, folder => { }))
+            () => preferences.SetPreviewSize(17, 12), phrase => opened = phrase, folder => { },
+            () => settingsOpened = true, () => helpOpened = true))
         {
             menu.Prepare(catalog, "");
+            MenuItem(menu.Items, "Settings…").PerformClick();
+            MenuItem(menu.Items, "Help…").PerformClick();
+            menu.SetShortcutHint("Ctrl+Shift+F23");
+            Require(settingsOpened && helpOpened && MenuItem(menu.Items, "Open PhraseTrail…").ShortcutKeyDisplayString == "Ctrl+Shift+F23",
+                "The tray menu opens settings and help and displays the current shortcut");
             var support = (ToolStripMenuItem)menu.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Support");
             Require(support.DropDownItems.Count == 1 && !support.DropDownItems[0].Enabled, "Submenu deferred until opening");
             support.ShowDropDown();
@@ -255,7 +264,7 @@ matches:
                 !MenuItem(actions.Items, "Copy to clipboard").Enabled && MenuItem(actions.Items, "Color").Enabled &&
                 MenuItem(actions.Items, "Open YAML in editor").Enabled, "Unsupported expansions can still be colored and edited");
             menu.Prepare(new Catalog(), "Loading phrases…");
-            Require(menu.Items[0].Text == "Loading phrases…" && menu.Items.Count == 7, "Menu snapshot replaced");
+            Require(menu.Items[0].Text == "Loading phrases…" && menu.Items.Count == 9, "Menu snapshot replaced");
         }
 
         var loaded = Catalog.Load(root);
@@ -279,6 +288,90 @@ matches:
             Require(colors.IndexFor(reloadedAuthored) == PhraseColors.NamedIndex("gray"), "Reset restores the original YAML color");
         }
         Require(File.ReadAllBytes(yaml).SequenceEqual(yamlBefore), "Color changes do not write to Espanso YAML");
+    }
+
+    static void CheckSettings(string root)
+    {
+        string path = Path.Combine(root, "shortcut-settings.txt");
+        string registryPath = @"Software\PhraseTrail-tests-" + Guid.NewGuid().ToString("N");
+        const string executable = @"C:\Program Files\PhraseTrail\PhraseTrail.exe";
+        var startup = new PickerStartup(executable, registryPath);
+        try
+        {
+            Require(!startup.IsRegistered(), "Startup is off before the user opts in");
+            startup.SetRegistered(true);
+            using (var key = Registry.CurrentUser.OpenSubKey(registryPath, true))
+            {
+                Require(startup.IsRegistered() && (string)key.GetValue(TrayProgram.Name) == "\"" + executable + "\" --startup",
+                    "Startup uses the quoted executable path and launch flag");
+                key.SetValue("Another app", "leave in place");
+            }
+            startup.SetRegistered(false);
+            using (var key = Registry.CurrentUser.OpenSubKey(registryPath))
+                Require(!startup.IsRegistered() && key.GetValue("Another app") != null, "Disabling startup removes only PhraseTrail");
+
+            var preferences = new TrayPreferences(path);
+            Require(preferences.Shortcut == PickerHotkey.Default, "New profiles use the default shortcut");
+            preferences.SetPreviewSize(12, 72);
+            const Keys first = Keys.Control | Keys.Alt | Keys.F21;
+            const Keys next = Keys.Control | Keys.Shift | Keys.F22;
+            const Keys occupied = Keys.Alt | Keys.Shift | Keys.F23;
+            using (var shortcut = new PickerHotkey(() => { }, first))
+            using (var blocker = new PickerHotkey(() => { }, occupied))
+            {
+                Require(shortcut.Registered && blocker.Registered, "Test combinations must be registered with Windows");
+                Require(!shortcut.TryChange(occupied, () => { throw new Exception("Unavailable shortcuts must not be saved"); }) &&
+                    shortcut.Combination == first, "A shortcut conflict preserves the current shortcut");
+                try
+                {
+                    shortcut.TryChange(next, () => { throw new IOException("Fixture save failure"); });
+                    throw new Exception("Expected an error from the settings store");
+                }
+                catch (IOException) { }
+                using (var replacement = new PickerHotkey(() => { }, next))
+                    Require(shortcut.Combination == first && replacement.Registered,
+                        "A failed save preserves the current shortcut and releases the replacement");
+
+                using (var settings = new TraySettingsForm(startup, shortcut, combination =>
+                    shortcut.TryChange(combination, () => preferences.SetShortcut(combination))))
+                {
+                    settings.Show();
+                    var layout = settings.Controls.OfType<TableLayoutPanel>().Single();
+                    var sections = layout.Controls.OfType<GroupBox>().Select(group => group.Controls[0]).ToArray();
+                    var launch = sections[0].Controls.OfType<CheckBox>().Single();
+                    Require(!launch.Checked, "The startup checkbox shows the stored preference");
+                    launch.AccessibilityObject.DoDefaultAction();
+                    Require(launch.Checked && startup.IsRegistered(), "Toggling startup on saves the setting immediately");
+                    launch.AccessibilityObject.DoDefaultAction();
+                    Require(!launch.Checked && !startup.IsRegistered(), "Toggling startup off removes the setting immediately");
+                    var keys = sections[1].Controls.OfType<FlowLayoutPanel>().First();
+                    keys.Controls.OfType<CheckBox>().Single(check => check.Text == "Alt").Checked = false;
+                    keys.Controls.OfType<CheckBox>().Single(check => check.Text == "Shift").Checked = true;
+                    keys.Controls.OfType<ComboBox>().Single().SelectedItem = Keys.F22;
+                    sections[1].Controls.OfType<FlowLayoutPanel>().Last().Controls.OfType<Button>()
+                        .Single(button => button.Text == "Apply shortcut").PerformClick();
+                    var restored = new TrayPreferences(path);
+                    Require(shortcut.Combination == next && restored.Shortcut == next && restored.PreviewLines == 72,
+                        "Applying the shortcut replaces it immediately and preserves other preferences on reload");
+                }
+                using (var previous = new PickerHotkey(() => { }, first))
+                    Require(previous.Registered, "Changing the shortcut releases the old combination");
+                using (var help = new TrayHelpForm(shortcut))
+                    Require(help.Controls.OfType<RichTextBox>().Single().Text.Contains(PickerHotkey.Display(next)),
+                        "Help shows the active shortcut");
+            }
+            using (var restarted = new PickerHotkey(() => { }, new TrayPreferences(path).Shortcut))
+                Require(restarted.Registered && restarted.Combination == next, "Restart registers the saved shortcut");
+            preferences.SetShortcut(PickerHotkey.Default);
+            Require(new TrayPreferences(path).Shortcut == PickerHotkey.Default, "Restore the default shortcut");
+            File.AppendAllText(path, "picker-shortcut\t" + (int)(Keys.Control | Keys.F12) + Environment.NewLine);
+            Require(new TrayPreferences(path).Shortcut == PickerHotkey.Default, "Ignore a reserved shortcut in stored settings");
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKey(registryPath, false);
+            File.Delete(path);
+        }
     }
 
     static void CheckPreview()
@@ -424,6 +517,122 @@ matches:
         finally { File.Delete(path); }
     }
 
+    static void CheckRename(string root)
+    {
+        string library = Directory.CreateDirectory(Path.Combine(root, "rename-fixture")).FullName;
+        string source = Path.Combine(library, @"Notes\Examples\entries.yml");
+        string moved = Path.Combine(library, @"Renamed Notes\Examples\entries.yml");
+        string topFile = Path.Combine(library, "plain.yml");
+        string renamedFile = Path.Combine(library, "Plain Examples.yaml");
+        string flat = Path.Combine(library, "flat.yml");
+        string profile = Path.Combine(library, "profile.txt");
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(source));
+            File.WriteAllText(source, String.Join("\r\n", new[] {
+                "matches:",
+                "  - {label: Same, trigger: ':same', replace: 'Keep me'} # first",
+                "  - {label: Same, trigger: ':same', replace: 'Select me'} # second",
+                "  - {replace: 'Flow without label'}",
+                "  - replace: Block without label",
+                "  - label:",
+                "    replace: Empty label",
+                "  - label: |- # title",
+                "      Multiline label",
+                "    form: 'Hello [[name]]'",
+                "  - label: &shared 'Shared'",
+                "    replace: Shared label",
+                "  - label: *shared",
+                "    replace: Own text",
+                ""
+            }), new UTF8Encoding(true));
+            File.WriteAllText(topFile, "matches: [{label: Plain, replace: Text}]");
+            File.WriteAllText(flat, "# Exported from PhraseExpress. Find labeled phrases in the Espanso search bar.\n" +
+                "matches:\n  # Support / Backup\n  - label: Exported\n    replace: Text\n");
+            var preferences = new TrayPreferences(profile);
+            var catalog = Catalog.Load(library);
+            Require(catalog.Issues.Count == 0, String.Join(", ", catalog.Issues));
+            var old = catalog.Phrases.Single(phrase => phrase.Template == "Select me");
+            preferences.TogglePin(old.ColorKey);
+            preferences.Set(old.ColorKey, "teal");
+            string key = old.RenameSource.Rename("Renamed: \"example\" # 👋", preferences);
+            string yaml = File.ReadAllText(source);
+            Require(yaml.Contains("{label: Same, trigger: ':same', replace: 'Keep me'} # first") &&
+                yaml.Contains("trigger: ':same', replace: 'Select me'} # second") &&
+                File.ReadAllBytes(source).Take(3).SequenceEqual(new byte[] { 239, 187, 191 }),
+                "Renaming a duplicate preserves the target content, trigger, sibling, comment, and encoding");
+            preferences = new TrayPreferences(profile);
+            Require(preferences.OrderFor(TrayPreferences.PinnedScope).Single() == key && preferences.Get(key) == "teal",
+                "Phrase renames preserve pins and color");
+            ExpectInvalid(() => old.RenameSource.Rename("Stale name", preferences));
+            Require(File.ReadAllText(source) == yaml, "Stale renames preserve the current YAML");
+
+            var titleChanges = new Dictionary<string, string> {
+                { "Flow without label", "New flow title" }, { "Block without label", "New block title" },
+                { "Empty label", "New empty title" }, { "Multiline label", "New form title" }
+            };
+            foreach (var rename in titleChanges)
+            {
+                catalog = Catalog.Load(library);
+                Find(catalog, rename.Key).RenameSource.Rename(rename.Value, preferences);
+                Require(Find(Catalog.Load(library), rename.Value).Label == rename.Value, "Rename round-trips YAML label " + rename.Key);
+            }
+            catalog = Catalog.Load(library);
+            Require(catalog.Phrases.Where(phrase => phrase.Label == "Shared").All(phrase => phrase.RenameSource == null),
+                "Anchored or aliased labels are left for editing in YAML");
+            var notes = catalog.Root.Children["Notes"];
+            var examples = notes.Children["Examples"];
+            var renamedPhrase = catalog.Phrases.Single(phrase => phrase.ColorKey == key);
+            var folderLocation = LibraryLocations.ExplorerLocation(library, catalog, new PickerRow(notes));
+            var phraseLocation = LibraryLocations.ExplorerLocation(library, catalog, new PickerRow(renamedPhrase));
+            var support = catalog.Root.Children["Support"];
+            var virtualLocation = LibraryLocations.ExplorerLocation(library, catalog, new PickerRow(support));
+            Require(!folderLocation.IsFile && folderLocation.Path == Path.Combine(library, "Notes") &&
+                phraseLocation.IsFile && phraseLocation.Path == source && virtualLocation.IsFile && virtualLocation.Path == flat,
+                "Explorer opens a physical folder or selects the appropriate YAML file");
+            Require(LibraryLocations.BackingEntry(library, catalog, support) == null, "Flat export grouping has no physical folder");
+            preferences.SetFolderName(support, "Operations");
+            Require(new TrayPreferences(profile).FolderName(support) == "Operations", "A virtual folder's display name is saved");
+
+            preferences.TogglePin(notes.ColorKey);
+            preferences.Set(examples.ColorKey, "orange");
+            var divider = PickerRow.NewSeparator(catalog.LibraryKey).Key;
+            preferences.SetOrder(examples.ColorKey, new[] { key, divider });
+            var remapped = LibraryLocations.Rename(library, catalog, notes, folderLocation, "Renamed Notes", preferences);
+            var next = Catalog.Load(library);
+            var newFolder = next.Root.Children["Renamed Notes"];
+            var newExamples = newFolder.Children["Examples"];
+            preferences = new TrayPreferences(profile);
+            Require(File.Exists(moved) && !File.Exists(source) && newFolder.ColorKey == remapped[notes.ColorKey] &&
+                preferences.Get(newExamples.ColorKey) == "orange" &&
+                preferences.OrderFor(newExamples.ColorKey).SequenceEqual(new[] { remapped[key], divider }) &&
+                preferences.OrderFor(TrayPreferences.PinnedScope).SequenceEqual(new[] { remapped[key], newFolder.ColorKey }),
+                "Moving a physical folder preserves descendant colors, order, separators, and pins");
+
+            var yamlGroup = next.Root.Children["plain.yml"];
+            var file = LibraryLocations.BackingEntry(library, next, yamlGroup);
+            ExpectInvalid(() => LibraryLocations.Rename(library, next, yamlGroup, file, "CON.yml", preferences));
+            LibraryLocations.Rename(library, next, yamlGroup, file, "Plain Examples.yaml", preferences);
+            Require(File.Exists(renamedFile) && !File.Exists(topFile) &&
+                Catalog.Load(library).Root.Children.ContainsKey("Plain Examples.yaml"), "Renaming a YAML group renames the backing file");
+        }
+        finally
+        {
+            foreach (string file in new[] { source, moved, topFile, renamedFile, flat, profile })
+                if (File.Exists(file)) File.Delete(file);
+            foreach (string directory in new[] { Path.GetDirectoryName(source), Path.GetDirectoryName(moved),
+                Path.Combine(library, "Notes"), Path.Combine(library, "Renamed Notes"), library })
+                if (Directory.Exists(directory)) Directory.Delete(directory);
+        }
+    }
+
+    static void ExpectInvalid(Action action)
+    {
+        try { action(); }
+        catch (InvalidOperationException) { return; }
+        throw new Exception("Expected the operation to reject the requested change.");
+    }
+
     static void CheckPicker(string root)
     {
         string settingsPath = root + ".picker-settings";
@@ -485,7 +694,7 @@ matches:
             Require(list.SelectedIndices[0] == 1 && list.Items[1].Text == "›  Topic", "Move down keeps the folder selected");
             moveUp.PerformClick();
             divider.PerformClick();
-            Require(list.SelectedIndices[0] == 1 && list.Items[1].Text.Contains("Separator") && !pin.Enabled,
+            Require(list.SelectedIndices[0] == 1 && list.Items[1].Text.All(ch => ch == '─') && list.Items[1].Text.Length > 0 && !pin.Enabled,
                 "Adding a separator selects a movable divider below the folder");
             moveDown.PerformClick();
             var stored = new TrayPreferences(settingsPath);
@@ -528,15 +737,16 @@ matches:
                     list.SelectedIndices.Count == 0 ? -1 : list.SelectedIndices[0], pin.Text, pin.Enabled));
             Action noop = () => { };
             using (var menu = new TrayBrowseMenu(colors, settings, save => { save(); picker.RefreshPreferences(); },
-                true, noop, noop, noop, noop, (phrase, insert) => { }, colors.Set, colors.Set,
-                phrase => { }, (phrase, caret) => { }, noop, phrase => picker.OpenContainingFolder(phrase, null), folder => picker.OpenFolderSearch(folder, null)))
+                noop, noop, noop, noop, (phrase, insert) => { }, colors.Set, colors.Set,
+                phrase => { }, (phrase, caret) => { }, noop, phrase => picker.OpenContainingFolder(phrase, null),
+                folder => picker.OpenFolderSearch(folder, null), noop, noop))
             {
                 var catalog = session.Current;
                 menu.Prepare(catalog, "");
                 var shortcut = (ToolStripMenuItem)menu.Items[0];
                 Require(((MatchPhrase)shortcut.Tag).ColorKey == edited.ColorKey && !shortcut.HasDropDownItems, "Pinned phrase is a direct tray action");
                 MenuItem(menu.ShowItemMenu(shortcut, new Point(10, 10)).Items, "Add separator below").PerformClick();
-                Require(list.VirtualListSize == 3 && list.Items[1].Text.Contains("Separator"),
+                Require(list.VirtualListSize == 3 && list.Items[1].Text.All(ch => ch == '─') && list.Items[1].Text.Length > 0,
                     "Adding a separator from the tray updates the pinned list");
                 var savedPins = new TrayPreferences(settingsPath).OrderFor(TrayPreferences.PinnedScope);
                 Require(PickerRow.PinnedRows(catalog, savedPins, "").ElementAt(1).IsSeparator &&
@@ -592,8 +802,45 @@ matches:
                 Require(search.Text == "" && list.VirtualListSize > 1 && list.Items[list.SelectedIndices[0]].Text.Contains("Date and form"),
                     "Open containing folder clears even a search within the current folder");
             }
+
+            ((Button)navigation.GetControlFromPosition(0, 0)).PerformClick();
+            int supportIndex = Enumerable.Range(0, list.VirtualListSize).Single(index => list.Items[index].Text == "›  Support");
+            list.SelectedIndices.Clear();
+            list.SelectedIndices.Add(supportIndex);
+            RenameFromPicker(list, "Operations");
+            Require(list.Items[list.SelectedIndices[0]].Text == "›  Operations", "Renaming a flat export folder refreshes its selected row");
+            search.Text = "Operations first";
+            WaitForPicker(() => list.VirtualListSize == 1 && list.Items[0].Text == "Flat first");
+            RenameFromPicker(list, "Flat first renamed");
+            WaitForPicker(() => !session.Loading && list.VirtualListSize == 1 && list.Items[0].Text == "Flat first renamed");
+            Require(list.Items[0].SubItems[1].Text == "Operations › Database",
+                "The main window shows the renamed phrase and searches under the folder's new display name");
         }
         Require(File.ReadAllBytes(yaml).SequenceEqual(before), "Pinning and reordering leave the source YAML untouched");
+    }
+
+    static void RenameFromPicker(ListView list, string name)
+    {
+        var menu = list.ContextMenuStrip;
+        menu.Show(list, new Point(4, 4));
+        Require(MenuItem(menu.Items, "Open in File Explorer").Enabled, "Explorer is available from the selected row menu");
+        bool submitted = false;
+        using (var timer = new System.Windows.Forms.Timer { Interval = 25 })
+        {
+            timer.Tick += (sender, args) =>
+            {
+                var dialog = Application.OpenForms.OfType<RenameEntryForm>().FirstOrDefault(form => form.Visible);
+                if (dialog == null) return;
+                timer.Stop();
+                dialog.Controls.OfType<Panel>().Single(panel => !(panel is FlowLayoutPanel)).Controls.OfType<TextBox>().Single().Text = name;
+                submitted = true;
+                dialog.AcceptButton.PerformClick();
+            };
+            timer.Start();
+            MenuItem(menu.Items, "Rename…").PerformClick();
+            menu.Close();
+        }
+        Require(submitted, "The main window's Rename action opens the rename dialog");
     }
 
     // Exercise the same modal choices for window close and the tray exit preflight.
@@ -722,8 +969,8 @@ matches:
             using (var colors = new PhraseColors(prefs))
             using (var picker = new PickerForm(session, colors, prefs, new PhraseActions(), noop, (p, caret) => { }))
             using (var menu = new TrayBrowseMenu(colors, prefs, save => { save(); picker.RefreshPreferences(); },
-                true, noop, noop, noop, noop, (p, paste) => { }, colors.Set, colors.Set, p => { }, (p, i) => { }, noop,
-                p => picker.OpenContainingFolder(p, null), f => picker.OpenFolderSearch(f, null)))
+                noop, noop, noop, noop, (p, paste) => { }, colors.Set, colors.Set, p => { }, (p, i) => { }, noop,
+                p => picker.OpenContainingFolder(p, null), f => picker.OpenFolderSearch(f, null), noop, noop))
             {
                 picker.ShowInTaskbar = false;
                 picker.OpenFor(null);

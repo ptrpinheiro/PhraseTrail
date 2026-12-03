@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using YamlDotNet.Core;
+using YamlDotNet.Core.Events;
 using YamlDotNet.RepresentationModel;
 
 internal sealed class CatalogFolder
@@ -118,7 +119,7 @@ internal sealed class Catalog
         folder.Phrases.Add(phrase);
     }
 
-    internal List<MatchPhrase> Search(string folder, string query)
+    internal List<MatchPhrase> Search(string folder, string query, Func<MatchPhrase, string> additionalKeyword = null)
     {
         string[] words = query.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
         if (folder.Length == 0 && words.Length == 0) return Phrases;
@@ -128,7 +129,7 @@ internal sealed class Catalog
         {
             if (prefix.Length > 0 && !phrase.Folder.Equals(folder, StringComparison.OrdinalIgnoreCase) &&
                 !phrase.Folder.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-            if (phrase.Matches(words)) shown.Add(phrase);
+            if (phrase.Matches(words, additionalKeyword == null ? "" : additionalKeyword(phrase))) shown.Add(phrase);
         }
         return shown;
     }
@@ -220,6 +221,12 @@ internal sealed class Catalog
                 var phrase = ReadPhrase(relative, folder, color, item);
                 phrase.SourcePath = filename;
                 phrase.SourceLine = line + 1;
+                phrase.SourceIndex = phrases.Count;
+                if (item.Anchor.IsEmpty && item.Tag.IsEmpty)
+                {
+                    if (revision == null) revision = PhraseSource.Revision(contents);
+                    phrase.RenameSource = LabelSource((YamlMappingNode)item, filename, relative, revision, contents, lineStarts);
+                }
                 var replace = Get(item, "replace") as YamlScalarNode;
                 if (replace != null && item.Anchor.IsEmpty && replace.Anchor.IsEmpty && replace.Tag.IsEmpty &&
                     Get(item, "html") == null && Get(item, "form") == null && Get(item, "markdown") == null &&
@@ -239,6 +246,28 @@ internal sealed class Catalog
         AssignColorKeys(filename, phrases);
         PhraseSource.BindFileKeys(phrases);
         return phrases;
+    }
+
+    static PhraseSource LabelSource(YamlMappingNode item, string path, string relative, string revision, string contents, int[] lineStarts)
+    {
+        int itemStart = Offset(item.Start, lineStarts);
+        if (itemStart < 0 || itemStart >= contents.Length) return null;
+        var node = Get(item, "label");
+        if (node == null)
+        {
+            if (item.Style == MappingStyle.Flow)
+                return contents[itemStart] == '{' ? new PhraseSource(path, relative, revision, itemStart + 1, itemStart + 1,
+                    false, true, "label: ", item.Children.Count == 0 ? "" : ", ") : null;
+            string newline = contents.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            return new PhraseSource(path, relative, revision, itemStart, itemStart, false, true,
+                "label: ", newline + new string(' ', (int)item.Start.Column - 1));
+        }
+        var label = node as YamlScalarNode;
+        if (label == null || !label.Anchor.IsEmpty || !label.Tag.IsEmpty) return null;
+        int start = Offset(label.Start, lineStarts), end = Offset(label.End, lineStarts);
+        if (start < itemStart || end < start || end > contents.Length) return null;
+        return new PhraseSource(path, relative, revision, start, end, label.Style == ScalarStyle.Literal ||
+            label.Style == ScalarStyle.Folded, true, start == end ? " " : "");
     }
 
     static void AssignColorKeys(string filename, List<MatchPhrase> phrases)

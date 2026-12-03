@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Windows.Forms;
 
 internal sealed class TrayPreferences
 {
@@ -10,7 +11,9 @@ internal sealed class TrayPreferences
     const string MinimumPreviewKey = "preview-minimum";
     internal const string PinnedScope = "pinned";
     const string PreviewLinesKey = "preview-lines";
+    const string ShortcutKey = "picker-shortcut";
     const string OrderPrefix = "order:";
+    const string NamePrefix = "name:";
     readonly string path;
     Dictionary<string, string> choices = new Dictionary<string, string>(StringComparer.Ordinal);
 
@@ -51,6 +54,22 @@ internal sealed class TrayPreferences
         });
     }
 
+    internal Keys Shortcut
+    {
+        get
+        {
+            int value;
+            return Int32.TryParse(Get(ShortcutKey), NumberStyles.None, CultureInfo.InvariantCulture, out value)
+                ? (Keys)value : PickerHotkey.Default;
+        }
+    }
+
+    internal void SetShortcut(Keys combination)
+    {
+        if (!PickerHotkey.IsValid(combination)) throw new ArgumentOutOfRangeException("combination");
+        Set(ShortcutKey, combination == PickerHotkey.Default ? null : ((int)combination).ToString(CultureInfo.InvariantCulture));
+    }
+
     internal string[] OrderFor(string scope)
     {
         return (Get(OrderPrefix + scope) ?? "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
@@ -59,16 +78,27 @@ internal sealed class TrayPreferences
 
     internal int Revision { get; private set; }
 
-    internal bool HasPhraseSettings { get { return choices.Keys.Any(key => key.Length == 44 || key.StartsWith(OrderPrefix, StringComparison.Ordinal)); } }
+    internal bool HasEntrySettings { get { return choices.Keys.Any(key => key.Length == 44 || IsFolderKey(key) ||
+        key.StartsWith(OrderPrefix, StringComparison.Ordinal) || key.StartsWith(NamePrefix, StringComparison.Ordinal)); } }
 
-    internal void RemapPhrases(Dictionary<string, string> remap)
+    internal bool HasFolderNames { get { return choices.Keys.Any(key => key.StartsWith(NamePrefix, StringComparison.Ordinal)); } }
+
+    internal string FolderName(CatalogFolder folder) { return Get(NamePrefix + folder.ColorKey) ?? folder.Name; }
+
+    internal void SetFolderName(CatalogFolder folder, string name)
+    {
+        Set(NamePrefix + folder.ColorKey, name == folder.Name ? null : name);
+    }
+
+    internal void RemapEntries(Dictionary<string, string> remap)
     {
         Update(updated =>
         {
-            // Take the colors from one snapshot so a new key can safely be another sibling's old key.
-            var colors = updated.Where(pair => remap.ContainsKey(pair.Key)).ToArray();
-            foreach (var pair in colors) updated.Remove(pair.Key);
-            foreach (var pair in colors) updated[remap[pair.Key]] = pair.Value;
+            // Read all moved settings before writing any destination keys.
+            var moves = updated.Select(pair => new { pair.Key, pair.Value, NewKey = RemapSettingKey(pair.Key, remap) })
+                .Where(pair => pair.NewKey != pair.Key).ToArray();
+            foreach (var pair in moves) updated.Remove(pair.Key);
+            foreach (var pair in moves) updated[pair.NewKey] = pair.Value;
             foreach (string scope in updated.Keys.Where(key => key.StartsWith(OrderPrefix, StringComparison.Ordinal)).ToArray())
                 updated[scope] = String.Join(",", updated[scope].Split(',').Select(key =>
                 {
@@ -76,6 +106,14 @@ internal sealed class TrayPreferences
                     return remap.TryGetValue(key, out replacement) ? replacement : key;
                 }).Distinct(StringComparer.Ordinal));
         });
+    }
+
+    static string RemapSettingKey(string key, Dictionary<string, string> remap)
+    {
+        int prefix = key.StartsWith(OrderPrefix, StringComparison.Ordinal) ? OrderPrefix.Length :
+            key.StartsWith(NamePrefix, StringComparison.Ordinal) ? NamePrefix.Length : 0;
+        string replacement;
+        return remap.TryGetValue(key.Substring(prefix), out replacement) ? key.Substring(0, prefix) + replacement : key;
     }
 
     internal void TogglePin(string key)
@@ -145,6 +183,10 @@ internal sealed class TrayPreferences
     {
         int count;
         if (key == PreviewLinesKey || key == MinimumPreviewKey) return TryPreviewLines(value, out count);
+        if (key == ShortcutKey)
+            return Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out count) && PickerHotkey.IsValid((Keys)count);
+        if (key.StartsWith(NamePrefix, StringComparison.Ordinal))
+            return IsFolderKey(key.Substring(NamePrefix.Length)) && !String.IsNullOrWhiteSpace(value);
         if (key.StartsWith(OrderPrefix, StringComparison.Ordinal))
         {
             string scope = key.Substring(OrderPrefix.Length);
