@@ -134,7 +134,7 @@ internal sealed class Catalog
         return shown;
     }
 
-    IEnumerable<string> YamlFiles(string folder)
+    internal IEnumerable<string> YamlFiles(string folder, bool includePrivate = false)
     {
         FileInfo[] files;
         DirectoryInfo[] directories;
@@ -148,21 +148,33 @@ internal sealed class Catalog
         catch (UnauthorizedAccessException error) { Issues.Add(error.Message); yield break; }
         foreach (var file in files)
         {
-            if (IsYaml(file.Name)) yield return file.FullName;
+            if (includePrivate ? HasYamlExtension(file.Name) : IsYaml(file.Name)) yield return file.FullName;
         }
         foreach (var child in directories)
         {
             if ((child.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-            foreach (string file in YamlFiles(child.FullName)) yield return file;
+            foreach (string file in YamlFiles(child.FullName, includePrivate)) yield return file;
         }
     }
 
     internal static bool IsYaml(string path)
     {
-        if (Path.GetFileName(path).StartsWith("_", StringComparison.Ordinal)) return false;
+        return !Path.GetFileName(path).StartsWith("_", StringComparison.Ordinal) && HasYamlExtension(path);
+    }
+
+    internal static bool HasYamlExtension(string path)
+    {
         string extension = Path.GetExtension(path);
         return String.Equals(extension, ".yml", StringComparison.OrdinalIgnoreCase) ||
             String.Equals(extension, ".yaml", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string FolderScope(string root, string folder)
+    {
+        string library = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToUpperInvariant();
+        using (var hash = SHA256.Create())
+            return folder.Length == 0 ? "library:" + Digest(hash, library) :
+                "folder:" + Digest(hash, library + "\0" + folder.ToUpperInvariant());
     }
 
     void ReadFile(string relative, string filename)
@@ -318,6 +330,12 @@ internal sealed class Catalog
 
     internal static YamlStream ParseYaml(string contents, out bool repaired)
     {
+        string parsedText;
+        return ParseYaml(contents, out repaired, out parsedText);
+    }
+
+    internal static YamlStream ParseYaml(string contents, out bool repaired, out string parsedText)
+    {
         repaired = false;
         while (true)
         {
@@ -325,6 +343,7 @@ internal sealed class Catalog
             try
             {
                 using (var reader = new StringReader(contents)) yaml.Load(reader);
+                parsedText = contents;
                 return yaml;
             }
             catch (YamlException error)

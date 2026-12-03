@@ -19,6 +19,7 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
     readonly Action<CatalogFolder, string> setFolderColor;
     readonly Action<MatchPhrase> openYaml, openContainingFolder;
     readonly Action<MatchPhrase, int> editText;
+    readonly Action<MatchPhrase> editMatch;
     readonly Action<CatalogFolder> openFolderSearch;
     readonly Dictionary<string, string> pinLabels = new Dictionary<string, string>(StringComparer.Ordinal);
     Action resumeOnEscape;
@@ -35,7 +36,7 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
         Action reload, Action exit, Action<MatchPhrase, bool> choose, Action<MatchPhrase, string> setColor,
         Action<CatalogFolder, string> setFolderColor, Action<MatchPhrase> openYaml, Action<MatchPhrase, int> editText,
         Action configurePreview, Action<MatchPhrase> openContainingFolder, Action<CatalogFolder> openFolderSearch,
-        Action configureSettings, Action showHelp)
+        Action configureSettings, Action showHelp, Action<MatchPhrase> editMatch = null)
     {
         this.colors = colors;
         this.preferences = preferences;
@@ -53,8 +54,10 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
             if (e.CloseReason == ToolStripDropDownCloseReason.Keyboard && resume != null) resume();
         };
         this.editText = editText;
+        this.editMatch = editMatch;
         find = new ToolStripMenuItem("Open PhraseTrail…", null, (sender, args) => search());
-        commands = new ToolStripItem[] { new ToolStripSeparator(), find,
+        var editor = new ToolStripMenuItem("Espanso Editor…", null, (sender, args) => editMatch(null)) { Visible = editMatch != null };
+        commands = new ToolStripItem[] { new ToolStripSeparator(), find, editor,
             new ToolStripMenuItem("Match folder…", null, (sender, args) => changeFolder()),
             new ToolStripMenuItem("Preview size…", null, (sender, args) => configurePreview()),
             new ToolStripMenuItem("Reload", null, (sender, args) => reload()),
@@ -235,6 +238,7 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
             commands.Add(new ToolStripMenuItem("Paste at cursor", null, (s, e) => choose(phrase, true)) { Enabled = available });
             commands.Add(new ToolStripMenuItem("Copy to clipboard", null, (s, e) => choose(phrase, false)) { Enabled = available });
             commands.Add("Edit text…", null, (s, e) => editText(phrase, 0));
+            if (editMatch != null) commands.Add("Espanso entry…", null, (s, e) => editMatch(phrase));
             commands.Add("Open containing folder", null, (s, e) => openContainingFolder(phrase));
             commands.Add("Open YAML in editor", null, (s, e) => openYaml(phrase));
             commands.Add(new ToolStripSeparator());

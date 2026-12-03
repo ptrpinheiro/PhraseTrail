@@ -21,8 +21,8 @@ internal sealed class Expansion
 
 internal sealed class MatchPhrase
 {
-    static readonly Regex Variable = new Regex(@"\{\{\s*([\w.-]+)\s*\}\}");
-    static readonly Regex FormField = new Regex(@"\[\[\s*([\w-]+)\s*\]\]");
+    internal static readonly Regex Variable = new Regex(@"\{\{\s*([\w.-]+)\s*\}\}");
+    internal static readonly Regex FormField = new Regex(@"\[\[\s*([\w-]+)\s*\]\]");
     static readonly Regex DateToken = new Regex("%(.)");
     static readonly Dictionary<string, string> DateParts = new Dictionary<string, string> {
         {"Y", "yyyy"}, {"y", "yy"}, {"m", "MM"}, {"d", "dd"}, {"H", "HH"}, {"I", "hh"},
@@ -149,13 +149,17 @@ internal sealed class MatchPhrase
                 : Catalog.Items(choices).ToArray()) : null;
             if (initial.Contains("{{") || (values != null && (values.Length == 0 || values.Any(v => v.Contains("{{")))))
                 return false;
-            int lineStart = field.Index > 0 ? layout.LastIndexOf('\n', field.Index - 1) + 1 : 0;
-            string prompt = layout.Substring(lineStart, field.Index - lineStart).Trim();
-            if (prompt.Length == 0 || prompt.Contains("[[")) prompt = name;
-            Fields.Add(new PhraseField { Key = key, Prompt = prompt, Default = initial, Choices = values,
+            Fields.Add(new PhraseField { Key = key, Prompt = FieldPrompt(layout, field), Default = initial, Choices = values,
                 Multiline = String.Equals(Catalog.Scalar(options, "multiline"), "true", StringComparison.OrdinalIgnoreCase) });
         }
         return true;
+    }
+
+    internal static string FieldPrompt(string layout, Match field)
+    {
+        int lineStart = field.Index > 0 ? layout.LastIndexOf('\n', field.Index - 1) + 1 : 0;
+        string prompt = layout.Substring(lineStart, field.Index - lineStart).Trim();
+        return prompt.Length == 0 || prompt.Contains("[[") ? field.Groups[1].Value : prompt;
     }
 
     static string DateMask(string value)

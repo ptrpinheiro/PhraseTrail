@@ -90,7 +90,7 @@ internal sealed class TrayPreferences
         Set(NamePrefix + folder.ColorKey, name == folder.Name ? null : name);
     }
 
-    internal void RemapEntries(Dictionary<string, string> remap)
+    internal void RemapEntries(Dictionary<string, string> remap, string movedEntry = null, string previousScope = null)
     {
         Update(updated =>
         {
@@ -98,13 +98,20 @@ internal sealed class TrayPreferences
             var moves = updated.Select(pair => new { pair.Key, pair.Value, NewKey = RemapSettingKey(pair.Key, remap) })
                 .Where(pair => pair.NewKey != pair.Key).ToArray();
             foreach (var pair in moves) updated.Remove(pair.Key);
-            foreach (var pair in moves) updated[pair.NewKey] = pair.Value;
+            foreach (var pair in moves)
+                if (pair.NewKey != null) updated[pair.NewKey] = pair.Value;
             foreach (string scope in updated.Keys.Where(key => key.StartsWith(OrderPrefix, StringComparison.Ordinal)).ToArray())
-                updated[scope] = String.Join(",", updated[scope].Split(',').Select(key =>
-                {
-                    string replacement;
-                    return remap.TryGetValue(key, out replacement) ? replacement : key;
-                }).Distinct(StringComparer.Ordinal));
+            {
+                string order = String.Join(",", updated[scope].Split(',')
+                    .Where(key => key != movedEntry || scope != OrderPrefix + previousScope)
+                    .Select(key =>
+                    {
+                        string replacement;
+                        return remap.TryGetValue(key, out replacement) ? replacement : key;
+                    }).Where(key => key != null).Distinct(StringComparer.Ordinal));
+                if (order.Length == 0) updated.Remove(scope);
+                else updated[scope] = order;
+            }
         });
     }
 
@@ -113,7 +120,8 @@ internal sealed class TrayPreferences
         int prefix = key.StartsWith(OrderPrefix, StringComparison.Ordinal) ? OrderPrefix.Length :
             key.StartsWith(NamePrefix, StringComparison.Ordinal) ? NamePrefix.Length : 0;
         string replacement;
-        return remap.TryGetValue(key.Substring(prefix), out replacement) ? key.Substring(0, prefix) + replacement : key;
+        if (!remap.TryGetValue(key.Substring(prefix), out replacement)) return key;
+        return replacement == null ? null : key.Substring(0, prefix) + replacement;
     }
 
     internal void TogglePin(string key)

@@ -114,6 +114,9 @@ matches:
             CheckPreview();
             CheckSave(root);
             CheckRename(root);
+            CheckMatchEditor(root);
+            CheckVariableYaml();
+            CheckFormYaml();
             CheckPicker(root);
             var empty = new Dictionary<string, string>();
             var now = new DateTime(2026, 1, 2, 21, 34, 56);
@@ -141,7 +144,7 @@ matches:
             int start = Int32.Parse(format.Groups[1].Value), end = Int32.Parse(format.Groups[2].Value);
             Require(Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(formatted), start, end - start) == rich.Html,
                 "HTML clipboard offsets must count UTF-8 bytes");
-            Console.WriteLine("Passed PhraseTrail regression tests, including entry renames, Explorer locations, startup registration, shortcut changes, and navigation.");
+            Console.WriteLine("Passed PhraseTrail regression tests, including form creation, interactive preview, YAML editing, tray actions, shortcuts, and navigation.");
             foreach (string directory in args)
             {
                 var real = Catalog.Load(directory);
@@ -176,6 +179,8 @@ matches:
         MatchPhrase opened = null;
         MatchPhrase edited = null;
         bool paste = false, settingsOpened = false, helpOpened = false;
+        MatchPhrase editorMatch = null;
+        int editorOpens = 0;
         Action noop = () => { };
         string settings = Path.Combine(root, "colors.txt");
         string yaml = Path.Combine(root, "flat.yml");
@@ -194,11 +199,14 @@ matches:
             (phrase, insert) => { selected = phrase; paste = insert; }, colors.Set, colors.Set,
             phrase => opened = phrase, (phrase, caret) => edited = phrase,
             () => preferences.SetPreviewSize(17, 12), phrase => opened = phrase, folder => { },
-            () => settingsOpened = true, () => helpOpened = true))
+            () => settingsOpened = true, () => helpOpened = true,
+            phrase => { editorMatch = phrase; editorOpens++; }))
         {
             menu.Prepare(catalog, "");
             MenuItem(menu.Items, "Settings…").PerformClick();
             MenuItem(menu.Items, "Help…").PerformClick();
+            MenuItem(menu.Items, "Espanso Editor…").PerformClick();
+            Require(editorOpens == 1 && editorMatch == null, "The tray opens the library editor");
             menu.SetShortcutHint("Ctrl+Shift+F23");
             Require(settingsOpened && helpOpened && MenuItem(menu.Items, "Open PhraseTrail…").ShortcutKeyDisplayString == "Ctrl+Shift+F23",
                 "The tray menu opens settings and help and displays the current shortcut");
@@ -225,6 +233,10 @@ matches:
                 "Editor action identifies the exact phrase source");
             MenuItem(actions.Items, "Edit text…").PerformClick();
             Require(edited == expected, "Edit text opens the selected phrase");
+            MenuItem(actions.Items, "Espanso entry…").PerformClick();
+            Require(editorOpens == 2 && editorMatch == expected, "The tray edits the selected match");
+            Require(!actions.Items.OfType<ToolStripMenuItem>().Any(item => item.Text == "Edit source YAML…"),
+                "The tray uses one menu entry to open the built-in editor");
             Require(!actions.Items.OfType<ToolStripMenuItem>().Any(item => item.Text == "Preview"), "The context menu has no duplicate preview command");
             var colorMenu = OpenColorMenu(menu, phraseItem);
             var green = MenuItem(colorMenu.DropDownItems, "Green");
@@ -264,7 +276,7 @@ matches:
                 !MenuItem(actions.Items, "Copy to clipboard").Enabled && MenuItem(actions.Items, "Color").Enabled &&
                 MenuItem(actions.Items, "Open YAML in editor").Enabled, "Unsupported expansions can still be colored and edited");
             menu.Prepare(new Catalog(), "Loading phrases…");
-            Require(menu.Items[0].Text == "Loading phrases…" && menu.Items.Count == 9, "Menu snapshot replaced");
+            Require(menu.Items[0].Text == "Loading phrases…" && menu.Items.Count == 10, "Menu snapshot replaced");
         }
 
         var loaded = Catalog.Load(root);
@@ -371,6 +383,295 @@ matches:
         {
             Registry.CurrentUser.DeleteSubKey(registryPath, false);
             File.Delete(path);
+        }
+    }
+
+    static void CheckMatchEditor(string root)
+    {
+        string library = Directory.CreateDirectory(Path.Combine(root, "match-editor")).FullName;
+        try
+        {
+            string path = Path.Combine(library, "base.yml");
+            string target = Path.Combine(Directory.CreateDirectory(Path.Combine(library, "Target")).FullName, "other.yaml");
+            string preferencesFile = Path.Combine(library, "editor-settings.txt");
+            const string neighboringEntry = "  - {label: Neighbor, trigger: ':neighbor', replace: same}";
+            var original = String.Join("\r\n", new[] {
+                "# Configuration header", "global_vars: []", "matches:", "  # picker-color: purple",
+                "  - label: Original # label note", "    triggers:", "      - ':old'",
+                "    replace: |- # body note", "      Old body", "    custom: {nested: [one, two]} # keep",
+                "  # Neighbor note", neighboringEntry, ""
+            });
+            File.WriteAllText(path, original, new UTF8Encoding(true));
+            const string destination = "matches: [{label: Other, replace: okay}, # last entry\n]\n";
+            File.WriteAllText(target, destination);
+            var preferences = new TrayPreferences(preferencesFile);
+            var file = MatchDocument.Open(library, path);
+            Require(file.CanChangeEntries && file.Phrases.Count == 2, "The editor reads block entries with nested fields");
+            string oldKey = file.Phrases[0].ColorKey;
+            string sourceScope = Catalog.FolderScope(library, file.Phrases[0].Folder);
+            preferences.TogglePin(oldKey);
+            preferences.Set(oldKey, "red");
+            preferences.SetOrder(sourceScope, file.Phrases.Reverse<MatchPhrase>().Select(phrase => phrase.ColorKey));
+
+            var fields = new MatchFields("Edited", "regex", new[] { @":find\d+" }, new[] { "help desk", "é" }, "First\n  👋 # literal");
+            file = file.Edit(0, fields, preferences);
+            string currentKey = file.Phrases[0].ColorKey;
+            Require(currentKey != oldKey && preferences.OrderFor(TrayPreferences.PinnedScope).Single() == currentKey &&
+                preferences.Get(currentKey) == "red" && preferences.OrderFor(sourceScope).Last() == currentKey,
+                "Editing the label and trigger preserves pin, color and order");
+            Require(file.Yaml.FieldsAt(0).Replacement == fields.Replacement && file.Yaml.FieldsAt(0).Triggers.Single() == fields.Triggers[0],
+                "The guided editor round-trips multiline Unicode and escaped regex triggers");
+            Require(file.Text.Contains("global_vars: []\r\n") && file.Text.Contains("# label note") &&
+                file.Text.Contains("# body note") && file.Text.Contains("custom: {nested: [one, two]} # keep") &&
+                file.Text.Contains("  # Neighbor note\r\n" + neighboringEntry + "\r\n") &&
+                File.ReadAllBytes(path).Take(3).SequenceEqual(new byte[] { 239, 187, 191 }),
+                "Guided editing preserves comments, unknown fields, neighbors, CRLF and BOM");
+
+            file = file.Duplicate(0, preferences);
+            Require(file.Phrases.Count == 3 && file.Yaml.SameMatch(0, file.Yaml, 2) &&
+                preferences.OrderFor(TrayPreferences.PinnedScope).Single() == file.Phrases[0].ColorKey &&
+                preferences.Get(file.Phrases[2].ColorKey) == null, "Duplicate copies YAML and keeps the original tray settings");
+            string before = file.Text;
+            bool rolledBack = false;
+            using (new FileStream(preferencesFile, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                try { file.Move(0, MatchDocument.Open(library, target), preferences); }
+                catch (IOException) { rolledBack = true; }
+            }
+            Require(rolledBack && File.ReadAllText(path) == before && File.ReadAllText(target) == destination,
+                "A failed move rolls back both YAML files");
+            var moved = file.Move(0, MatchDocument.Open(library, target), preferences);
+            file = MatchDocument.Open(library, path);
+            Require(moved.Phrases.Select(phrase => phrase.Label).SequenceEqual(new[] { "Other", "Edited" }) &&
+                file.Phrases.Select(phrase => phrase.Label).SequenceEqual(new[] { "Neighbor", "Edited" }) &&
+                moved.Text.Contains("# last entry") && moved.Phrases.Last().PickerColor == "purple" &&
+                preferences.OrderFor(TrayPreferences.PinnedScope).Single() == moved.Phrases.Last().ColorKey &&
+                preferences.Get(moved.Phrases.Last().ColorKey) == "red" && preferences.OrderFor(sourceScope).Length == 1,
+                "Moving the selected duplicate keeps its comments, pin and color and removes its old folder position");
+            moved = moved.Delete(1, preferences);
+            Require(!preferences.OrderFor(TrayPreferences.PinnedScope).Any() && moved.Phrases.Single().Label == "Other",
+                "Deleting a match clears its pin and leaves the other entries");
+            moved = moved.Delete(0, preferences);
+            Require(moved.Text.Contains("matches: []") && moved.Phrases.Count == 0, "Deleting the last match leaves an empty list");
+
+            var draft = MatchDocument.New(library, Path.Combine(library, "new.yml"));
+            Require(!File.Exists(draft.Path), "A new file is only written on save");
+            var searchOnly = new MatchFields("Find this", "", new string[0], new[] { "search" }, "search only");
+            draft = draft.Add(searchOnly, preferences);
+            draft = draft.Add(new MatchFields("", "triggers", new[] { ":x", ":y" }, new string[0], "👋"), preferences);
+            draft = draft.Edit(1, new MatchFields("Choice", "trigger", new[] { ":z" }, new[] { "topic" }, "updated"), preferences);
+            draft = draft.Edit(1, new MatchFields("Choice", "", new string[0], new string[0], "updated"), preferences);
+            Require(draft.Yaml.FieldsAt(0).TriggerMode == "" && draft.Yaml.FieldsAt(1).TriggerMode == "" &&
+                draft.Yaml.FieldsAt(1).SearchTerms.Length == 0, "Flow entries support adding, changing and removing trigger and search fields");
+
+            ExpectInvalid(() => draft.SaveYaml("matches: [", preferences));
+            ExpectInvalid(() => draft.SaveYaml("matches: [not-a-match]", preferences));
+            Require(File.ReadAllText(draft.Path) == draft.Text, "Invalid source YAML leaves the file intact");
+            draft = draft.SaveYaml("# YAML editor\nmatches:\n  - label: Advanced\n    form: 'Name [[name]]'\n", preferences);
+            Require(draft.Phrases.Single().Fields.Single().Key == "name", "The source editor can save a native Espanso form");
+            File.AppendAllText(draft.Path, "# external change\n");
+            bool stale = false;
+            try { draft.SaveYaml(draft.Text.Replace("Advanced", "Stale edit"), preferences); }
+            catch (IOException) { stale = true; }
+            Require(stale && File.ReadAllText(draft.Path).EndsWith("# external change\n"), "The source editor rejects stale drafts");
+            Require(MatchEditorForm.RestoreLineEndings("a\r\nb\nc\r\n", "a\nb\nc\n", "a\nb\nchanged\n") ==
+                "a\r\nb\nchanged\r\n", "Source editing preserves line endings outside the edited region");
+            CheckMatchEditorWindow(library, file.Phrases.First(), preferences);
+        }
+        finally { Directory.Delete(library, true); }
+    }
+
+    static void CheckMatchEditorWindow(string root, MatchPhrase phrase, TrayPreferences preferences)
+    {
+        using (var session = new CatalogSession(root))
+        using (var editor = new MatchEditorForm(session, preferences))
+        {
+            Require(editor.OpenTarget(phrase), "The editor can open a picker selection");
+            editor.Show();
+            var controls = NestedControls(editor).ToArray();
+            var tabs = controls.OfType<TabControl>().Single();
+            var label = controls.OfType<TextBox>().Single(control => control.AccessibleName == "Match label");
+            var source = controls.OfType<RichTextBox>().Single(control => control.AccessibleName == "Source YAML");
+            var save = controls.OfType<Button>().Single(control => control.Text == "Save");
+            Require(label.Text == phrase.Label && tabs.SelectedTab.Text == "Match", "The guided editor opens on the selected match");
+            label.Text = "Renamed from editor";
+            save.PerformClick();
+            Require(MatchDocument.Open(root, phrase.SourcePath).Phrases.Any(item => item.Label == "Renamed from editor"),
+                "Using Save in the guided editor writes the source file");
+            Require(tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[] { "Match", "Variables", "Forms", "YAML" }),
+                "The Forms tab is between Variables and YAML");
+            tabs.SelectedIndex = 1;
+            AddFixtureVariable(editor);
+            Require(save.Enabled && MatchDocument.Open(root, phrase.SourcePath).Yaml.VariablesAt(phrase.SourceIndex).Length == 0,
+                "Applying a variable creates a draft without writing the file");
+            save.PerformClick();
+            Require(tabs.SelectedTab.Text == "Variables" &&
+                MatchDocument.Open(root, phrase.SourcePath).Yaml.VariablesAt(phrase.SourceIndex).Single().Name == "stamp",
+                "Saving writes the staged local variable and keeps the Variables tab open");
+            var scope = controls.OfType<ComboBox>().Single(control => control.AccessibleName == "Variable scope");
+            var variables = controls.OfType<ListView>().Single(control => control.AccessibleName == "Variables");
+            scope.SelectedIndex = 1;
+            Require(variables.Items.Count == 0, "The globals scope shows the variables defined in the current file");
+            tabs.SelectedIndex = 2;
+            controls.OfType<Button>().Single(control => control.Text == "Create form").PerformClick();
+            WithEditorDialog(editor, "Add prompt…", "Add prompt", dialog =>
+            {
+                var inputs = NestedControls(dialog).ToArray();
+                inputs.OfType<TextBox>().Single(control => control.AccessibleName == "Form field name").Text = "status";
+                inputs.OfType<TextBox>().Single(control => control.AccessibleName == "Prompt text").Text = "Status:";
+                inputs.OfType<ComboBox>().Single(control => control.AccessibleName == "Form field control").SelectedIndex = 2;
+                inputs.OfType<RichTextBox>().Single(control => control.AccessibleName == "Form field default").Text = "Open";
+                inputs.OfType<RichTextBox>().Single(control => control.AccessibleName == "Dropdown choices").Text = "Closed\nOpen";
+                inputs.OfType<Button>().Single(control => control.Text == "Apply").PerformClick();
+                Require(dialog.DialogResult == DialogResult.OK, "The prompt dialog stages dropdown options");
+            });
+            Require(save.Enabled && MatchDocument.Open(root, phrase.SourcePath).Yaml.FormsAt(phrase.SourceIndex).Length == 0,
+                "Creating a form and adding a prompt stage a draft");
+            WithEditorDialog(editor, "Preview…", "Form preview", dialog =>
+            {
+                var inputs = NestedControls(dialog).ToArray();
+                var sample = inputs.OfType<TextBox>().Single(control => control.AccessibleName == "Rendered text");
+                var dropdown = inputs.OfType<ComboBox>().Single();
+                Require(sample.Text.Contains("Status: Open") && dropdown.Text == "Open", "The preview loads the dropdown default");
+                dropdown.SelectedIndex = 0;
+                Require(sample.Text.Contains("Status: Closed"), "The preview updates for a new selection");
+                dialog.Close();
+            });
+            save.PerformClick();
+            Require(tabs.SelectedTab.Text == "Forms" &&
+                MatchDocument.Open(root, phrase.SourcePath).Yaml.FormsAt(phrase.SourceIndex).Single().GetOptions("status").Default == "Open",
+                "Saving writes the form and keeps the Forms tab open");
+            tabs.SelectedIndex = 3;
+            Require(source.Text.Contains("Renamed from editor") && source.Text.Contains("stamp") && source.Text.Contains("form_fields:") &&
+                source.GetLineFromCharIndex(source.SelectionStart) > 0,
+                "The YAML tab shows the saved file and locates the selected match");
+            source.Text = source.Text.Replace("Renamed from editor", "Renamed in YAML");
+            save.PerformClick();
+            Require(MatchDocument.Open(root, phrase.SourcePath).Phrases.Any(item => item.Label == "Renamed in YAML"),
+                "Using Save in the built-in YAML tab writes the source file");
+        }
+    }
+
+    static void AddFixtureVariable(MatchEditorForm editor)
+    {
+        WithEditorDialog(editor, "Add variable…", "Add variable", dialog =>
+        {
+            var fields = NestedControls(dialog).ToArray();
+            fields.OfType<TextBox>().Single(control => control.AccessibleName == "Variable name").Text = "stamp";
+            fields.OfType<ComboBox>().Single(control => control.AccessibleName == "Variable type").Text = "date";
+            fields.OfType<RichTextBox>().Single(control => control.AccessibleName == "Variable parameters").Text = "format: \"%Y-%m-%d\"";
+            fields.OfType<Button>().Single(control => control.Text == "Apply").PerformClick();
+            Require(dialog.DialogResult == DialogResult.OK, "The variable dialog stages guided fields");
+        });
+    }
+
+    static void WithEditorDialog(MatchEditorForm editor, string command, string caption, Action<Form> check)
+    {
+        Exception failure = null;
+        bool opened = false;
+        using (var timer = new System.Windows.Forms.Timer { Interval = 20 })
+        {
+            timer.Tick += (s, e) =>
+            {
+                var dialog = Application.OpenForms.Cast<Form>().FirstOrDefault(form => form.Text == caption);
+                if (dialog == null) return;
+                timer.Stop();
+                opened = true;
+                try { check(dialog); }
+                catch (Exception error) { failure = error; }
+                finally { if (dialog.DialogResult == DialogResult.None && !dialog.IsDisposed) dialog.Close(); }
+            };
+            timer.Start();
+            NestedControls(editor).OfType<Button>().Single(button => button.Text == command).PerformClick();
+        }
+        if (failure != null) ExceptionDispatchInfo.Capture(failure).Throw();
+        Require(opened, "The " + caption + " dialog opens from " + command);
+    }
+
+    static void CheckFormYaml()
+    {
+        const string sibling = "  - {label: Neighbor, replace: Untouched}";
+        var plain = new MatchYaml("matches:\r\n  - {label: Reply, trigger: ':reply', replace: Hello}\r\n" + sibling + "\r\n");
+        var guided = plain.CreateForm(0).SetFormLayout(0, -1, "Hello [[name]]\nStatus: [[status]]\n[[name]]");
+        var initial = new PhraseField { Key = "name", Default = "Guest", Multiline = true };
+        var choice = new PhraseField { Key = "status", Default = "Open", Choices = new[] { "Open", "Closed" } };
+        guided = guided.SetFormField(0, -1, initial).SetFormField(0, -1, choice);
+        var form = guided.FormsAt(0).Single();
+        var fields = form.Prompts(form.Layout).ToArray();
+        Require(fields.Length == 2 && fields[0].Multiline && fields[0].Default == "Guest" && fields[1].Prompt == "Status:" &&
+            fields[1].Choices.SequenceEqual(choice.Choices), "Short forms load text, multiline and static dropdown fields");
+        Require(form.Preview(form.Layout, new Dictionary<string, string> { {"name", "Ana"}, {"status", "Closed"} }) ==
+            "Hello Ana\nStatus: Closed\nAna", "A repeated placeholder shares one sample value");
+        Require(guided.Text.EndsWith(sibling + "\r\n") && guided.Text.Contains("trigger: ':reply'"), "Creating a form preserves neighboring entries and triggers");
+        guided = guided.SetFormLayout(0, -1, "Hello [[name]]").RemoveFormField(0, -1, "status");
+        Require(!guided.Text.Contains("type: choice") && guided.FormsAt(0).Single().GetOptions("name").Multiline,
+            "Removing a field preserves the other field's options");
+        ExpectInvalid(() => guided.SetFormField(0, -1, new PhraseField { Key = "status", Default = "Absent", Choices = new[] { "Open" } }));
+
+        const string other = "          keep: {layout: untouched} # other parameter";
+        const string feature = "            topics: {type: list, values: [one, two]} # keep list box";
+        var verbose = new MatchYaml("matches:\n  - label: Imported\n    replace: '{{pe_form.name}} {{extra}}'\n    vars:\n" +
+            "      - name: extra\n        type: clipboard\n      - name: pe_form\n        type: form\n        params:\n" +
+            "          layout: |- # layout\n            Name: [[name]]\n            Topics: [[topics]]\n            Team: [[team]]\n" +
+            other + "\n          fields:\n            name:\n              # keep field comment\n              default: Original\n" + feature +
+            "\n            team: {type: choice, values: '{{teams}}'}\n      - {name: other, type: form, params: {layout: '[[x]]'}}\n");
+        int firstForm = verbose.FormsAt(0).First().VariableIndex;
+        verbose = verbose.SetFormLayout(0, firstForm, "Customer: [[name]]\nTopics: [[topics]]\nTeam: [[team]]")
+            .SetFormField(0, firstForm, new PhraseField { Key = "name", Default = "Guest" });
+        form = verbose.FormsAt(0).First();
+        Require(verbose.FormsAt(0).Length == 2 && form.GetOptions("name").Default == "Guest" &&
+            form.GetOptions("topics") == null && form.GetOptions("team") == null, "A match can expose multiple form variables and preserve advanced fields");
+        Require(verbose.Text.Contains("# layout") && verbose.Text.Contains("# keep field comment") &&
+            verbose.Text.Contains(other) && verbose.Text.Contains(feature) &&
+            verbose.Text.Contains("team: {type: choice, values: '{{teams}}'}") &&
+            verbose.Text.Contains("replace: '{{pe_form.name}} {{extra}}'"), "Editing a form variable preserves other parameters and the match replacement");
+        Require(form.Preview(form.Layout, new Dictionary<string, string> { {"name", "Sample"} }) == "Sample {{extra}}",
+            "A verbose preview substitutes the selected form’s fields into the match’s replacement");
+        ExpectInvalid(() => verbose.RemoveFormField(0, firstForm, "name"));
+    }
+
+    static void CheckVariableYaml()
+    {
+        const string sibling = "      - {name: kept, type: clipboard} # sibling\r\n";
+        const string untouched = "  - {label: Other, replace: Other, vars: [{name: other, type: clipboard}]}\r\n";
+        var source = new MatchYaml("# Header\r\nglobal_vars: [] # globals\r\nmatches:\r\n" +
+            "  - label: With variables\r\n    replace: '{{used}}'\r\n    vars:\r\n" +
+            "      - name: used # name\r\n        type: echo\r\n        params:\r\n          echo: Hello\r\n" +
+            "        extension_field: keep\r\n" + sibling + untouched);
+        Require(source.VariablesAt(0).Select(item => item.Name).SequenceEqual(new[] { "used", "kept" }) &&
+            source.VariablesAt(-1).Length == 0, "Local and global variables are loaded independently");
+        var text = new VariableFields("used", "form", "layout: |-\n  Name [[who]]\nfields:\n  who: {multiline: true}",
+            new[] { "kept" }, false);
+        var edited = source.SetVariable(0, 0, text);
+        var read = edited.VariablesAt(0).First();
+        Require(read.Type == "form" && read.Parameters.Contains("Name [[who]]") && read.Parameters.Contains("multiline: true") &&
+            read.Dependencies.Single() == "kept" && read.InjectVariables == false, "The editor saves nested parameters and options");
+        Require(edited.Text.Contains("name: used # name") && edited.Text.Contains("extension_field: keep\r\n") &&
+            edited.Text.Contains(sibling) && edited.Text.EndsWith(untouched), "Editing a variable preserves surrounding YAML and comments");
+        var global = new VariableFields("team", "echo", "echo: Team", new string[0], null);
+        edited = edited.SetVariable(-1, -1, global);
+        Require(edited.VariablesAt(-1).Single().Name == "team" && edited.VariablesAt(1).Single().Name == "other" &&
+            edited.Text.Contains("# globals"), "A global can be added without disturbing other variables");
+        var date = new VariableFields("today", "date", "format: \"%Y/%m/%d\"", new string[0], null);
+        edited = edited.SetVariable(0, -1, date).DeleteVariable(0, 1);
+        Require(edited.VariablesAt(0).Select(item => item.Name).SequenceEqual(new[] { "used", "today" }) &&
+            edited.Text.EndsWith(untouched), "A block variable list supports appending and deleting exact entries");
+        edited = edited.DeleteVariable(1, 0).DeleteVariable(-1, 0).DeleteVariable(0, 1).DeleteVariable(0, 0);
+        Require(edited.VariablesAt(0).Length == 0 && edited.VariablesAt(1).Length == 0 && edited.VariablesAt(-1).Length == 0,
+            "Removing the last variable leaves an empty list in both YAML styles");
+        var inline = new MatchYaml("matches: [{label: Inline, replace: Text}]\n").SetVariable(0, -1, date);
+        Require(inline.VariablesAt(0).Single().Type == "date", "A match without vars can acquire a local variable in flow YAML");
+        ExpectInvalid(() => inline.SetVariable(0, -1, date));
+        ExpectInvalid(() => source.SetVariable(-1, -1, new VariableFields("bad name", "echo", "", new string[0], null)));
+        ExpectInvalid(() => source.SetVariable(-1, -1, new VariableFields("valid", "echo", "[1, 2]", new string[0], null)));
+    }
+
+    static IEnumerable<Control> NestedControls(Control parent)
+    {
+        foreach (Control control in parent.Controls)
+        {
+            yield return control;
+            foreach (var child in NestedControls(control)) yield return child;
         }
     }
 
@@ -654,13 +955,14 @@ matches:
 
     static void CheckPickerWindow(string root, string settingsPath)
     {
-        MatchPhrase edited = null;
+        MatchPhrase edited = null, matchEditorSelection = null;
         var settings = new TrayPreferences(settingsPath);
         string yaml = Path.Combine(root, "Topic", "Items", "test.yaml");
         byte[] before = File.ReadAllBytes(yaml);
         using (var session = new CatalogSession(root))
         using (var colors = new PhraseColors(settings))
-        using (var picker = new PickerForm(session, colors, settings, new PhraseActions(), () => { }, (phrase, caret) => edited = phrase))
+        using (var picker = new PickerForm(session, colors, settings, new PhraseActions(), () => { },
+            (phrase, caret) => edited = phrase, phrase => matchEditorSelection = phrase))
         {
             picker.ShowInTaskbar = false;
             picker.OpenFor(null);
@@ -680,10 +982,12 @@ matches:
             var hint = (Label)organize.GetControlFromPosition(3, 0);
             var buttons = (FlowLayoutPanel)layout.GetControlFromPosition(0, 4);
             var pin = buttons.Controls.OfType<Button>().Single(button => button.Text == "Pi&n");
+            var editMatch = buttons.Controls.OfType<Button>().Single(button => button.Text.Replace("&", "") == "Espanso entry…");
             var topic = session.Current.Root.Children["Topic"];
             int topicIndex = rootRows.Single(item => item.Text == "›  Topic").Index;
             list.SelectedIndices.Clear();
             list.SelectedIndices.Add(topicIndex);
+            Require(editMatch.Visible && !editMatch.Enabled, "The Espanso entry button is visible and disabled on folders");
             MoveSelectedToTop(list);
             Require(list.Items[0].Text == "›  Topic" &&
                 new TrayPreferences(settingsPath).OrderFor(session.Current.LibraryKey)[0] == topic.ColorKey,
@@ -714,6 +1018,16 @@ matches:
             Require(edit.Enabled, "A result can be edited directly after search");
             edit.PerformClick();
             Require(edited != null && edited.Label == "Date and form", "Edit opens the selected result");
+            Require(editMatch.Enabled && editMatch.Left > edit.Right, "Espanso entry is next to Edit text for a phrase");
+            editMatch.PerformClick();
+            Require(matchEditorSelection == edited, "The bottom Espanso entry button opens the selected phrase");
+            matchEditorSelection = null;
+            list.ContextMenuStrip.Show(list, new Point(10, 10));
+            MenuItem(list.ContextMenuStrip.Items, "Espanso entry…").PerformClick();
+            Require(matchEditorSelection == edited, "The picker sends the selected match to the guided editor");
+            Require(!list.ContextMenuStrip.Items.OfType<ToolStripMenuItem>().Any(item => item.Text == "Edit source YAML…"),
+                "The picker uses one menu entry to open the built-in editor");
+            list.ContextMenuStrip.Close();
             picker.Hide();
             picker.OpenFor(null);
             Require(search.Text == "Date and form" && list.SelectedIndices.Count == 1,

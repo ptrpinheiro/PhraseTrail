@@ -24,6 +24,7 @@ internal sealed class PickerForm : Form
     readonly Button paste = new Button { Text = "&Paste", AutoSize = true };
     readonly Button copy = new Button { Text = "&Copy", AutoSize = true };
     readonly Button edit = new Button { Text = "&Edit text…", AutoSize = true };
+    readonly Button editMatchButton = new Button { Text = "Espanso en&try…", AutoSize = true };
     readonly Button library = new Button { Text = "&Library", AutoSize = true };
     readonly Button pinned = new Button { Text = "P&inned", AutoSize = true };
     readonly Button pin = new Button { Text = "Pi&n", AutoSize = true };
@@ -65,7 +66,7 @@ internal sealed class PickerForm : Form
     bool showingPinned, searching, updatingRows, filtering, applying;
 
     internal PickerForm(CatalogSession session, PhraseColors colors, TrayPreferences preferences, PhraseActions phraseActions, Action chooseFolder,
-        Action<MatchPhrase, int> editText)
+        Action<MatchPhrase, int> editText, Action<MatchPhrase> editMatch = null)
     {
         this.session = session;
         this.preferences = preferences;
@@ -160,6 +161,8 @@ internal sealed class PickerForm : Form
             WrapContents = false };
         buttons.Controls.Add(paste);
         buttons.Controls.Add(copy);
+        editMatchButton.Visible = editMatch != null;
+        buttons.Controls.Add(editMatchButton);
         buttons.Controls.Add(edit);
         buttons.Controls.Add(pin);
         buttons.Controls.Add(issues);
@@ -239,6 +242,12 @@ internal sealed class PickerForm : Form
             var phrase = SelectedPhrase;
             if (phrase != null) editText(phrase, 0);
         };
+        editMatchButton.Click += (s, e) =>
+        {
+            var phrase = SelectedPhrase;
+            if (phrase != null && editMatch != null) editMatch(phrase);
+        };
+        tips.SetToolTip(editMatchButton, "Edit this entry in the Espanso Editor");
         reload.Click += (s, e) => session.Reload();
         choose.Click += (s, e) => chooseFolder();
         issues.Click += (s, e) => MessageBox.Show(this, String.Join(Environment.NewLine, session.Current.Issues.Take(12)) +
@@ -268,6 +277,7 @@ internal sealed class PickerForm : Form
         var pasteItem = new ToolStripMenuItem("Paste at cursor", null, async (s, e) => await UsePhrase(true));
         var copyItem = new ToolStripMenuItem("Copy to clipboard", null, async (s, e) => await UsePhrase(false));
         var editItem = new ToolStripMenuItem("Edit text…", null, (s, e) => edit.PerformClick());
+        var editMatchItem = new ToolStripMenuItem("Espanso entry…", null, (s, e) => editMatchButton.PerformClick());
         var rename = new ToolStripMenuItem("Rename…", null, async (s, e) => await RenameSelected()) { ShortcutKeyDisplayString = "F2" };
         var explorer = new ToolStripMenuItem("Open in File Explorer", null, (s, e) => OpenInExplorer());
         var phraseSeparator = new ToolStripSeparator();
@@ -283,7 +293,7 @@ internal sealed class PickerForm : Form
         var separatorItem = new ToolStripMenuItem("Add separator below", null, (s, e) => ChangeSeparator());
         pinItem.Click += async (s, e) => await TogglePin();
         move.DropDownItems.AddRange(new ToolStripItem[] { first, earlier, later, last });
-        itemMenu.Items.AddRange(new ToolStripItem[] { searchFolder, pasteItem, copyItem, editItem, phraseSeparator,
+        itemMenu.Items.AddRange(new ToolStripItem[] { searchFolder, pasteItem, copyItem, editItem, editMatchItem, phraseSeparator,
             pinItem, containing, rename, explorer, separatorItem, move });
         itemMenu.Opening += (s, e) =>
         {
@@ -291,9 +301,11 @@ internal sealed class PickerForm : Form
             if (row == null || filtering || applying) { e.Cancel = true; return; }
             searchFolder.Visible = row.Folder != null;
             pasteItem.Visible = copyItem.Visible = editItem.Visible = phraseSeparator.Visible = row.Phrase != null;
+            editMatchItem.Visible = row.Phrase != null && editMatchButton.Visible;
             pasteItem.Enabled = paste.Enabled;
             copyItem.Enabled = copy.Enabled;
             editItem.Enabled = edit.Enabled;
+            editMatchItem.Enabled = editMatchButton.Enabled;
             move.Enabled = CanReorder;
             containing.Visible = row.Phrase != null;
             pinItem.Visible = !row.IsSeparator;
@@ -750,7 +762,7 @@ internal sealed class PickerForm : Form
         bool available = !filtering && !applying && !actions.Busy && phrase != null && phrase.Unavailable == null;
         paste.Enabled = available;
         copy.Enabled = available;
-        edit.Enabled = !filtering && !applying && phrase != null;
+        edit.Enabled = editMatchButton.Enabled = !filtering && !applying && phrase != null;
         moveUp.Enabled = CanReorder && SelectedIndex > 0;
         moveDown.Enabled = CanReorder && SelectedIndex >= 0 && SelectedIndex < rows.Count - 1;
         moveHint.Text = !String.IsNullOrWhiteSpace(search.Text) ? "Clear search to move phrases and folders." :

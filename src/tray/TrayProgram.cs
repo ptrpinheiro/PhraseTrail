@@ -73,6 +73,7 @@ internal sealed class TrayContext : ApplicationContext
     readonly CatalogSession catalog;
     readonly PickerHotkey shortcut;
     readonly Icon icon, trayIcon;
+    MatchEditorForm matchEditor;
     PasteTarget menuTarget;
     bool showingDialog;
 
@@ -84,7 +85,7 @@ internal sealed class TrayContext : ApplicationContext
         trayIcon = new Icon(icon, SystemInformation.SmallIconSize);
         colors = new PhraseColors(preferences);
         catalog = new CatalogSession(folder);
-        picker = new PickerForm(catalog, colors, preferences, actions, ChooseFolder, OpenTextEditor) { Icon = icon };
+        picker = new PickerForm(catalog, colors, preferences, actions, ChooseFolder, OpenTextEditor, OpenMatchEditor) { Icon = icon };
         shortcut = new PickerHotkey(ShowPicker, preferences.Shortcut);
         menu = new TrayBrowseMenu(colors, preferences, SaveMenuLayout, OpenSearchFromMenu,
             () => dispatcher.BeginInvoke((Action)ChooseFolder), catalog.Reload, RequestExit, UseFromMenu,
@@ -99,7 +100,7 @@ internal sealed class TrayContext : ApplicationContext
                 var target = menuTarget;
                 dispatcher.BeginInvoke((Action)(() => picker.OpenFolderSearch(folderToSearch, target)));
             }, () => dispatcher.BeginInvoke((Action)ConfigureSettings),
-            () => dispatcher.BeginInvoke((Action)OpenHelp));
+            () => dispatcher.BeginInvoke((Action)OpenHelp), OpenMatchEditor);
         UpdateMenuShortcut();
         menu.Opening += (sender, args) =>
         {
@@ -136,7 +137,10 @@ internal sealed class TrayContext : ApplicationContext
         {
             var result = picker.Visible ? dialog.ShowDialog(picker) : dialog.ShowDialog();
             if (result != DialogResult.OK) return;
+            bool changed = !String.Equals(catalog.DirectoryPath, dialog.SelectedPath, StringComparison.OrdinalIgnoreCase);
+            if (changed && matchEditor != null && !matchEditor.ConfirmDraft()) return;
             catalog.UseFolder(dialog.SelectedPath);
+            if (changed && matchEditor != null) matchEditor.MatchFolderChanged();
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(TrayProgram.PreferencesFile));
@@ -153,7 +157,8 @@ internal sealed class TrayContext : ApplicationContext
         showingDialog = true;
         try
         {
-            if (CanCloseWorkingCopies(workingCopies.ToArray())) ExitThread();
+            if (CanCloseWorkingCopies(workingCopies.ToArray()) && (matchEditor == null || matchEditor.ConfirmDraft()))
+                ExitThread();
         }
         finally { showingDialog = false; }
     }
@@ -201,6 +206,22 @@ internal sealed class TrayContext : ApplicationContext
             workingCopies.Add(editor);
             editor.FormClosed += (s, e) => workingCopies.Remove(editor);
             editor.Show();
+        }));
+    }
+
+    void OpenMatchEditor(MatchPhrase phrase)
+    {
+        dispatcher.BeginInvoke((Action)(() =>
+        {
+            if (matchEditor == null)
+            {
+                matchEditor = new MatchEditorForm(catalog, preferences) { Icon = icon };
+                matchEditor.FormClosed += (s, e) => matchEditor = null;
+            }
+            matchEditor.OpenTarget(phrase);
+            if (!matchEditor.Visible) matchEditor.Show();
+            if (matchEditor.WindowState == FormWindowState.Minimized) matchEditor.WindowState = FormWindowState.Normal;
+            matchEditor.Activate();
         }));
     }
 
@@ -298,6 +319,7 @@ internal sealed class TrayContext : ApplicationContext
             menu.Dispose();
             shortcut.Dispose();
             picker.Dispose();
+            if (matchEditor != null) matchEditor.Dispose();
             foreach (var editor in workingCopies.ToArray()) editor.Dispose();
             workingCopies.Clear();
             catalog.Dispose();
