@@ -242,6 +242,11 @@ internal sealed class PickerForm : Form
             var phrase = SelectedPhrase;
             if (phrase != null) editText(phrase, 0);
         };
+        preview.MouseClick += (s, e) =>
+        {
+            if (e.Button == MouseButtons.Left && edit.Enabled && preview.ClientRectangle.Contains(e.Location))
+                editText(SelectedPhrase, PhraseTextForm.CaretFromPreview(preview, e.Location));
+        };
         editMatchButton.Click += (s, e) =>
         {
             var phrase = SelectedPhrase;
@@ -734,6 +739,7 @@ internal sealed class PickerForm : Form
         var phrase = SelectedPhrase;
         previewTitle.Text = phrase == null ? "Phrase preview" : phrase.Label;
         tips.SetToolTip(previewTitle, phrase == null ? null : phrase.Label);
+        tips.SetToolTip(preview, phrase == null ? null : "Click to edit or copy part of the phrase.");
         string text = phrase == null ? "" : phrase.Template.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n");
         if (preview.Text != text) preview.Text = text;
 

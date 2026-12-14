@@ -73,6 +73,13 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
         find.ShortcutKeyDisplayString = shortcut;
     }
 
+    internal void ShowFromTray(Point position)
+    {
+        if (Visible) return;
+        Show(position, ToolStripDropDownDirection.AboveLeft);
+        if (Visible) WindowsPaste.SetForegroundWindow(Handle);
+    }
+
     internal void Prepare(Catalog current, string message)
     {
         if (current.Phrases.Count != 0) message = null;

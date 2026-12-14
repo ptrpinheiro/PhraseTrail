@@ -203,6 +203,11 @@ matches:
             phrase => { editorMatch = phrase; editorOpens++; }))
         {
             menu.Prepare(catalog, "");
+            var workArea = Screen.PrimaryScreen.WorkingArea;
+            menu.ShowFromTray(new Point(workArea.Right - 1, workArea.Bottom - 1));
+            Application.DoEvents();
+            Require(menu.Visible && workArea.Contains(menu.Bounds), "The left-click phrases menu opens within the screen working area");
+            menu.Close();
             MenuItem(menu.Items, "Settings…").PerformClick();
             MenuItem(menu.Items, "Help…").PerformClick();
             MenuItem(menu.Items, "Espanso Editor…").PerformClick();
@@ -324,6 +329,7 @@ matches:
 
             var preferences = new TrayPreferences(path);
             Require(preferences.Shortcut == PickerHotkey.Default, "New profiles use the default shortcut");
+            Require(preferences.PhraseMenuButton == MouseButtons.Left, "Left-click opens the phrases menu by default");
             preferences.SetPreviewSize(12, 72);
             const Keys first = Keys.Control | Keys.Alt | Keys.F21;
             const Keys next = Keys.Control | Keys.Shift | Keys.F22;
@@ -344,8 +350,9 @@ matches:
                     Require(shortcut.Combination == first && replacement.Registered,
                         "A failed save preserves the current shortcut and releases the replacement");
 
+                int trayButtonChanges = 0;
                 using (var settings = new TraySettingsForm(startup, shortcut, combination =>
-                    shortcut.TryChange(combination, () => preferences.SetShortcut(combination))))
+                    shortcut.TryChange(combination, () => preferences.SetShortcut(combination)), preferences, () => trayButtonChanges++))
                 {
                     settings.Show();
                     var layout = settings.Controls.OfType<TableLayoutPanel>().Single();
@@ -365,12 +372,26 @@ matches:
                     var restored = new TrayPreferences(path);
                     Require(shortcut.Combination == next && restored.Shortcut == next && restored.PreviewLines == 72,
                         "Applying the shortcut replaces it immediately and preserves other preferences on reload");
+                    var swap = sections[2].Controls.OfType<CheckBox>().Single();
+                    Require(!swap.Checked, "Tray click settings show the default mapping");
+                    swap.AccessibilityObject.DoDefaultAction();
+                    restored = new TrayPreferences(path);
+                    Require(swap.Checked && trayButtonChanges == 1 && restored.PhraseMenuButton == MouseButtons.Right &&
+                        restored.PreviewLines == 72 && restored.Shortcut == next, "Swapping tray clicks saves immediately and preserves the other settings");
+                    swap.AccessibilityObject.DoDefaultAction();
+                    Require(!swap.Checked && trayButtonChanges == 2 && new TrayPreferences(path).PhraseMenuButton == MouseButtons.Left,
+                        "Clearing the checkbox restores the default mouse buttons");
                 }
                 using (var previous = new PickerHotkey(() => { }, first))
                     Require(previous.Registered, "Changing the shortcut releases the old combination");
-                using (var help = new TrayHelpForm(shortcut))
-                    Require(help.Controls.OfType<RichTextBox>().Single().Text.Contains(PickerHotkey.Display(next)),
-                        "Help shows the active shortcut");
+                using (var help = new TrayHelpForm(shortcut, MouseButtons.Right))
+                {
+                    string instructions = help.Controls.OfType<RichTextBox>().Single().Text;
+                    Require(instructions.Contains(PickerHotkey.Display(next)) &&
+                        instructions.Contains("Right-click the tray icon to open the phrases menu") &&
+                        instructions.Contains("Left-click the tray icon to open the PhraseTrail window"),
+                        "Help shows the active shortcut and swapped tray clicks");
+                }
             }
             using (var restarted = new PickerHotkey(() => { }, new TrayPreferences(path).Shortcut))
                 Require(restarted.Registered && restarted.Combination == next, "Restart registers the saved shortcut");
@@ -378,6 +399,8 @@ matches:
             Require(new TrayPreferences(path).Shortcut == PickerHotkey.Default, "Restore the default shortcut");
             File.AppendAllText(path, "picker-shortcut\t" + (int)(Keys.Control | Keys.F12) + Environment.NewLine);
             Require(new TrayPreferences(path).Shortcut == PickerHotkey.Default, "Ignore a reserved shortcut in stored settings");
+            File.AppendAllText(path, "phrase-menu-button\tmiddle" + Environment.NewLine);
+            Require(new TrayPreferences(path).PhraseMenuButton == MouseButtons.Left, "Ignore an invalid saved mouse button");
         }
         finally
         {
@@ -956,21 +979,28 @@ matches:
     static void CheckPickerWindow(string root, string settingsPath)
     {
         MatchPhrase edited = null, matchEditorSelection = null;
+        int editCaret = -1;
         var settings = new TrayPreferences(settingsPath);
         string yaml = Path.Combine(root, "Topic", "Items", "test.yaml");
         byte[] before = File.ReadAllBytes(yaml);
         using (var session = new CatalogSession(root))
         using (var colors = new PhraseColors(settings))
         using (var picker = new PickerForm(session, colors, settings, new PhraseActions(), () => { },
-            (phrase, caret) => edited = phrase, phrase => matchEditorSelection = phrase))
+            (phrase, caret) => { edited = phrase; editCaret = caret; }, phrase => matchEditorSelection = phrase))
         {
             picker.ShowInTaskbar = false;
             picker.OpenFor(null);
             session.Start();
             var layout = (TableLayoutPanel)picker.Controls[0];
             var search = (TextBox)((TableLayoutPanel)layout.GetControlFromPosition(0, 0)).GetControlFromPosition(1, 0);
-            var list = (ListView)((SplitContainer)layout.GetControlFromPosition(0, 2)).Panel1.Controls[0];
+            var browser = (SplitContainer)layout.GetControlFromPosition(0, 2);
+            var list = (ListView)browser.Panel1.Controls[0];
+            var preview = (TextBox)((TableLayoutPanel)browser.Panel2.Controls[0]).GetControlFromPosition(0, 1);
+            var mouseClick = typeof(Control).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic);
             WaitForPicker(() => !session.Loading && list.VirtualListSize != 0);
+            mouseClick.Invoke(preview, new object[] { new MouseEventArgs(MouseButtons.Left, 1, 5, 5, 0) });
+            Require(edited == null, "Clicking the empty preview of a folder does not open an editor");
             var rootRows = Enumerable.Range(0, list.VirtualListSize).Select(index => list.Items[index]);
             Require(rootRows.Any(item => item.Text == "›  Topic") &&
                 rootRows.All(item => item.SubItems.Count == 2 && item.Text.StartsWith("›  ")),
@@ -1016,8 +1046,14 @@ matches:
             var edit = buttons.Controls.OfType<Button>().Single(button => button.Text == "&Edit text…");
             Require(!moveUp.Enabled && !moveDown.Enabled && hint.Text.Contains("Clear search"), "Search explains how to enable moves");
             Require(edit.Enabled, "A result can be edited directly after search");
+            var point = preview.GetPositionFromCharIndex(4);
+            mouseClick.Invoke(preview, new object[] { new MouseEventArgs(MouseButtons.Right, 1, point.X, point.Y, 0) });
+            Require(edited == null, "Right-clicking the preview does not open an editor");
+            mouseClick.Invoke(preview, new object[] { new MouseEventArgs(MouseButtons.Left, 1, point.X, point.Y, 0) });
+            Require(edited != null && edited.Label == "Date and form" && editCaret == 4,
+                "Clicking the preview opens the phrase editor at the clicked character");
             edit.PerformClick();
-            Require(edited != null && edited.Label == "Date and form", "Edit opens the selected result");
+            Require(edited != null && edited.Label == "Date and form" && editCaret == 0, "Edit opens the selected result at the beginning");
             Require(editMatch.Enabled && editMatch.Left > edit.Right, "Espanso entry is next to Edit text for a phrase");
             editMatch.PerformClick();
             Require(matchEditorSelection == edited, "The bottom Espanso entry button opens the selected phrase");

@@ -92,6 +92,15 @@ internal sealed class PhraseTextForm : Form
         };
     }
 
+    internal static int CaretFromPreview(TextBox preview, Point point)
+    {
+        int index = preview.GetCharIndexFromPosition(point);
+        string text = preview.Text;
+        string prefix = text.Substring(0, Math.Max(0, Math.Min(index, text.Length)));
+        // RichTextBox uses a single character for each newline.
+        return prefix.Replace("\r\n", "\n").Length;
+    }
+
     internal bool ConfirmClose()
     {
         if (body.Text == savedText) return true;

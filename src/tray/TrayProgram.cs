@@ -110,9 +110,24 @@ internal sealed class TrayContext : ApplicationContext
                 ? "No phrases in the match folder" : "Could not load the match folder");
             menu.Prepare(catalog.Current, message);
         };
-        tray = new NotifyIcon { Icon = trayIcon, Text = TrayBuild.Tooltip, ContextMenuStrip = menu, Visible = true };
-        tray.MouseClick += (sender, args) => { if (args.Button == MouseButtons.Left) ShowPicker(); };
+        tray = new NotifyIcon { Icon = trayIcon, Text = TrayBuild.Tooltip };
+        UpdateTrayMenuButton();
+        tray.MouseClick += HandleTrayClick;
+        tray.Visible = true;
         catalog.Start();
+    }
+
+    void UpdateTrayMenuButton()
+    {
+        // NotifyIcon opens its attached context menu automatically on right-click.
+        tray.ContextMenuStrip = preferences.PhraseMenuButton == MouseButtons.Right ? menu : null;
+    }
+
+    void HandleTrayClick(object sender, MouseEventArgs args)
+    {
+        if (showingDialog || actions.Busy || (args.Button != MouseButtons.Left && args.Button != MouseButtons.Right)) return;
+        if (args.Button != preferences.PhraseMenuButton) ShowPicker();
+        else if (args.Button == MouseButtons.Left) menu.ShowFromTray(Cursor.Position);
     }
 
     void OpenSearchFromMenu()
@@ -272,7 +287,7 @@ internal sealed class TrayContext : ApplicationContext
             if (!shortcut.TryChange(combination, () => preferences.SetShortcut(combination))) return false;
             UpdateMenuShortcut();
             return true;
-        }))
+        }, preferences, UpdateTrayMenuButton))
             ShowDialog(settings);
     }
 
@@ -284,7 +299,7 @@ internal sealed class TrayContext : ApplicationContext
     void OpenHelp()
     {
         if (showingDialog || actions.Busy) return;
-        using (var help = new TrayHelpForm(shortcut)) ShowDialog(help);
+        using (var help = new TrayHelpForm(shortcut, preferences.PhraseMenuButton)) ShowDialog(help);
     }
 
     DialogResult ShowDialog(Form dialog)

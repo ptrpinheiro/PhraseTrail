@@ -12,6 +12,7 @@ internal sealed class TrayPreferences
     internal const string PinnedScope = "pinned";
     const string PreviewLinesKey = "preview-lines";
     const string ShortcutKey = "picker-shortcut";
+    const string PhraseMenuButtonKey = "phrase-menu-button";
     const string OrderPrefix = "order:";
     const string NamePrefix = "name:";
     readonly string path;
@@ -68,6 +69,17 @@ internal sealed class TrayPreferences
     {
         if (!PickerHotkey.IsValid(combination)) throw new ArgumentOutOfRangeException("combination");
         Set(ShortcutKey, combination == PickerHotkey.Default ? null : ((int)combination).ToString(CultureInfo.InvariantCulture));
+    }
+
+    internal MouseButtons PhraseMenuButton
+    {
+        get { return Get(PhraseMenuButtonKey) == "right" ? MouseButtons.Right : MouseButtons.Left; }
+    }
+
+    internal void SetPhraseMenuButton(MouseButtons button)
+    {
+        if (button != MouseButtons.Left && button != MouseButtons.Right) throw new ArgumentOutOfRangeException("button");
+        Set(PhraseMenuButtonKey, button == MouseButtons.Right ? "right" : null);
     }
 
     internal string[] OrderFor(string scope)
@@ -193,6 +205,7 @@ internal sealed class TrayPreferences
         if (key == PreviewLinesKey || key == MinimumPreviewKey) return TryPreviewLines(value, out count);
         if (key == ShortcutKey)
             return Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out count) && PickerHotkey.IsValid((Keys)count);
+        if (key == PhraseMenuButtonKey) return value == "right";
         if (key.StartsWith(NamePrefix, StringComparison.Ordinal))
             return IsFolderKey(key.Substring(NamePrefix.Length)) && !String.IsNullOrWhiteSpace(value);
         if (key.StartsWith(OrderPrefix, StringComparison.Ordinal))

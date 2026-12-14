@@ -16,7 +16,8 @@ internal sealed class TraySettingsForm : Form
     readonly Label shortcutStatus = new Label { AutoSize = true, MaximumSize = new Size(424, 0) };
     readonly Button apply = new Button { Text = "Apply shortcut", AutoSize = true };
 
-    internal TraySettingsForm(PickerStartup windowsStartup, PickerHotkey shortcut, Func<Keys, bool> changeShortcut)
+    internal TraySettingsForm(PickerStartup windowsStartup, PickerHotkey shortcut, Func<Keys, bool> changeShortcut,
+        TrayPreferences preferences, Action trayButtonChanged)
     {
         Text = "PhraseTrail settings";
         Font = SystemFonts.MessageBoxFont;
@@ -57,6 +58,8 @@ internal sealed class TraySettingsForm : Form
         reset.Click += (sender, args) => SetCombination(PickerHotkey.Default);
         apply.Click += (sender, args) => ApplyShortcut(shortcut, changeShortcut);
 
+        ConfigureTrayClicks(AddSection(layout, "Tray icon clicks"), preferences, trayButtonChanged);
+
         var close = new Button { Text = "Close", DialogResult = DialogResult.Cancel, Anchor = AnchorStyles.Right };
         layout.Controls.Add(close);
         Controls.Add(layout);
@@ -73,6 +76,27 @@ internal sealed class TraySettingsForm : Form
         group.Controls.Add(content);
         layout.Controls.Add(group);
         return content;
+    }
+
+    static void ConfigureTrayClicks(FlowLayoutPanel layout, TrayPreferences preferences, Action trayButtonChanged)
+    {
+        var swap = new CheckBox { Text = "Open the phrases menu with right-click", AutoSize = true,
+            Checked = preferences.PhraseMenuButton == MouseButtons.Right };
+        var hint = new Label { Text = "The other button opens the PhraseTrail window.", AutoSize = true };
+        var status = new Label { AutoSize = true, Visible = false };
+        layout.Controls.AddRange(new Control[] { swap, hint, status });
+        swap.Click += (sender, args) =>
+        {
+            try
+            {
+                preferences.SetPhraseMenuButton(swap.Checked ? MouseButtons.Right : MouseButtons.Left);
+                trayButtonChanged();
+                status.Visible = false;
+            }
+            catch (IOException) { status.Text = "Could not save the tray click setting. Try again."; status.Visible = true; }
+            catch (UnauthorizedAccessException) { status.Text = "Could not write to the PhraseTrail settings."; status.Visible = true; }
+            swap.Checked = preferences.PhraseMenuButton == MouseButtons.Right;
+        };
     }
 
     void ReadStartup(PickerStartup windowsStartup)

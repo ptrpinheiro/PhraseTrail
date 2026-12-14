@@ -240,12 +240,7 @@ internal sealed class TrayPreviewPopup : Form
         Point inBody = body.PointToClient(point);
         if (!body.ClientRectangle.Contains(inBody)) return null;
         if (!String.IsNullOrEmpty(phrase.Template))
-        {
-            int index = body.GetCharIndexFromPosition(inBody);
-            string prefix = body.Text.Substring(0, Math.Min(index, body.TextLength));
-            // RichTextBox uses a single character for each newline.
-            caret = prefix.Replace("\r\n", "\n").Length;
-        }
+            caret = PhraseTextForm.CaretFromPreview(body, inBody);
         return phrase;
     }
 
