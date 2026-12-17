@@ -36,7 +36,7 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
         Action reload, Action exit, Action<MatchPhrase, bool> choose, Action<MatchPhrase, string> setColor,
         Action<CatalogFolder, string> setFolderColor, Action<MatchPhrase> openYaml, Action<MatchPhrase, int> editText,
         Action configurePreview, Action<MatchPhrase> openContainingFolder, Action<CatalogFolder> openFolderSearch,
-        Action configureSettings, Action showHelp, Action<MatchPhrase> editMatch = null)
+        Action configureSettings, Action showHelp, Action<MatchPhrase> editMatch = null, Action createFromClipboard = null)
     {
         this.colors = colors;
         this.preferences = preferences;
@@ -57,13 +57,17 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
         this.editMatch = editMatch;
         find = new ToolStripMenuItem("Open PhraseTrail…", null, (sender, args) => search());
         var editor = new ToolStripMenuItem("Espanso Editor…", null, (sender, args) => editMatch(null)) { Visible = editMatch != null };
-        commands = new ToolStripItem[] { new ToolStripSeparator(), find, editor,
+        var items = new List<ToolStripItem> { new ToolStripSeparator(), find };
+        if (createFromClipboard != null)
+            items.Add(new ToolStripMenuItem("New from clipboard…", null, (sender, args) => createFromClipboard()));
+        items.AddRange(new ToolStripItem[] { editor,
             new ToolStripMenuItem("Match folder…", null, (sender, args) => changeFolder()),
             new ToolStripMenuItem("Preview size…", null, (sender, args) => configurePreview()),
             new ToolStripMenuItem("Reload", null, (sender, args) => reload()),
             new ToolStripMenuItem("Settings…", null, (sender, args) => configureSettings()),
             new ToolStripMenuItem("Help…", null, (sender, args) => showHelp()),
-            new ToolStripMenuItem("Exit", null, (sender, args) => exit()) };
+            new ToolStripMenuItem("Exit", null, (sender, args) => exit()) });
+        commands = items.ToArray();
         Items.AddRange(commands);
         hoverPreview = new TrayHoverPreview(this, preferences);
     }
@@ -100,11 +104,24 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
                 pinLabels.Clear();
                 if (order.Length > 0)
                 {
-                    var pins = PickerRow.PinnedRows(current, order, "");
+                    var pins = PickerRow.SavedRows(current, order, "");
                     QualifyPinLabels(pins);
                     AddRows(Items, current, pins, true);
                 }
                 pinnedItems = Items.Count;
+                var recent = preferences.Recent(current.LibraryKey);
+                if (recent.Length > 0)
+                {
+                    var rows = PickerRow.SavedRows(current, recent, "");
+                    AddBranch(Items, "Recently used", children =>
+                    {
+                        pinLabels.Clear();
+                        QualifyPinLabels(rows);
+                        AddRows(children, current, rows, true);
+                        if (rows.Count > 0) children.Add(new ToolStripSeparator());
+                        children.Add("Clear recent history", null, (s, e) => saveLayout(() => preferences.ClearRecent(current.LibraryKey)));
+                    }).Name = "Recent";
+                }
                 var library = PickerRow.FolderRows(current.Root, preferences.OrderFor(current.LibraryKey));
                 library.RemoveAll(row => pinKeys.Contains(row.Key));
                 if (pinnedItems > 0 && library.Any(row => !row.IsSeparator)) Items.Add(new ToolStripSeparator());
@@ -275,11 +292,11 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
         var parent = phrase == null ? ((CatalogFolder)item.Tag).Parent : phrase.Category;
         string scope = pinnedShortcut ? TrayPreferences.PinnedScope : parent.ColorKey ?? built.LibraryKey;
         var order = preferences.OrderFor(scope);
-        var rows = pinnedShortcut ? PickerRow.PinnedRows(built, order, "") : PickerRow.FolderRows(parent, order);
+        var rows = pinnedShortcut ? PickerRow.SavedRows(built, order, "") : PickerRow.FolderRows(parent, order);
         int after = rows.FindIndex(row => row.Key == key) + 1;
         // The root tree omits promoted pins and renders consecutive dividers as one line.
         var following = rows.Skip(after).Where(row => pinnedShortcut || parent.Parent != null || !pinKeys.Contains(row.Key)).ToList();
-        if (after > 0 && following.Any(row => !row.IsSeparator))
+        if ((item.OwnerItem == null || item.OwnerItem.Name != "Recent") && after > 0 && following.Any(row => !row.IsSeparator))
         {
             var dividers = new HashSet<string>(following.TakeWhile(row => row.IsSeparator).Select(row => row.Key));
             commands.Add(dividers.Count > 0 ? "Remove separator below" : "Add separator below", null, (s, e) =>
@@ -303,6 +320,7 @@ internal sealed class TrayBrowseMenu : ContextMenuStrip, IMessageFilter
 
     static string EntryKey(ToolStripItem item)
     {
+        if (item.Name == "Recent") return "Recent";
         var folder = item.Tag as CatalogFolder;
         if (folder != null) return folder.ColorKey;
         var phrase = item.Tag as MatchPhrase;

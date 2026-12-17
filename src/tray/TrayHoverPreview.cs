@@ -218,7 +218,7 @@ internal sealed class TrayPreviewPopup : Form
         minimum = minimumLines;
         phrase = current;
         limit = lineLimit;
-        caption.Text = current.Label;
+        caption.Text = current.Label + (current.Triggers == null || current.Triggers.Length == 0 ? "" : "    ·    " + current.TriggerSummary);
         caption.UseMnemonic = false;
         bool truncated;
         int shown;
@@ -226,8 +226,9 @@ internal sealed class TrayPreviewPopup : Form
         body.Text = shown == 0 ? "No text preview available." : text;
         body.Select(0, 0);
         wheelRemainder = 0;
-        status.Text = truncated ? String.Format("Showing the first {0} lines.", shown) :
-            (current.Unavailable ?? (current.SourceLine > 0 ? current.File + " · line " + current.SourceLine : current.File) ?? "");
+        status.UseMnemonic = false;
+        status.Text = current.Unavailable ?? (truncated ? String.Format("Showing the first {0} lines.", shown) :
+            (current.SourceLine > 0 ? current.File + " · line " + current.SourceLine : current.File) ?? "");
         // Measure the non-text space, including the caption, footer, borders and scrollbars.
         PerformLayout();
         preferredHeight = Height - body.ClientSize.Height + Math.Max(minimumLines, shown) * body.Font.Height + 4;

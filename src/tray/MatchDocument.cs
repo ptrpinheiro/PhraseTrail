@@ -92,6 +92,11 @@ internal sealed class MatchDocument
 
     internal MatchDocument Edit(int index, MatchFields fields, TrayPreferences preferences)
     {
+        return SaveStaged(StageEdit(index, fields), preferences);
+    }
+
+    internal MatchDocument StageEdit(int index, MatchFields fields)
+    {
         var next = Updated(Yaml.Edit(index, fields));
         CheckRows(next, Phrases.Count, index, 0);
         var edited = next.Yaml.FieldsAt(index);
@@ -99,25 +104,32 @@ internal sealed class MatchDocument
             !edited.Triggers.SequenceEqual(fields.Triggers) || !edited.SearchTerms.SequenceEqual(fields.SearchTerms) ||
             edited.Replacement != fields.Replacement)
             throw new InvalidOperationException("The guided edit could not be applied. Use the YAML tab for this match.");
-        Commit(this, next, InOrder(next, -1), preferences);
         return next;
     }
 
     internal MatchDocument Add(MatchFields fields, TrayPreferences preferences)
     {
+        return SaveStaged(StageAdd(fields), preferences);
+    }
+
+    internal MatchDocument StageAdd(MatchFields fields)
+    {
         var next = Updated(Yaml.Add(fields));
         CheckRows(next, Phrases.Count + 1, -1, 0);
-        Commit(this, next, InOrder(next, -1), preferences);
         return next;
     }
 
     internal MatchDocument Duplicate(int index, TrayPreferences preferences)
     {
+        return SaveStaged(StageDuplicate(index), preferences);
+    }
+
+    internal MatchDocument StageDuplicate(int index)
+    {
         var entry = Transferable(index);
         var next = Updated(Yaml.Append(entry));
         CheckRows(next, Phrases.Count + 1, -1, 0);
         CheckTransfer(index, next);
-        Commit(this, next, InOrder(next, -1), preferences);
         return next;
     }
 
@@ -168,17 +180,50 @@ internal sealed class MatchDocument
             throw new InvalidOperationException("Copying this match would change its YAML values. Use the YAML tab to move it.");
     }
 
+    internal MatchPhrase SaveScalar(int index, string updated, bool label, string value, TrayPreferences preferences)
+    {
+        var next = Updated(updated);
+        if (next.Phrases.Count != Phrases.Count)
+            throw new InvalidOperationException("The edit changed the number of matches.");
+        if (CanChangeEntries) CheckRows(next, Phrases.Count, index, 0);
+        var edited = next.Phrases[index];
+        if (label && edited.Label != value)
+            throw new InvalidOperationException("The new label could not be saved.");
+        if (!label && (edited.EditableSource == null || edited.Template != value))
+            throw new InvalidOperationException("The edited match could not be saved as plain text.");
+        Commit(this, next, InOrder(next, -1), preferences);
+        return edited;
+    }
+
     internal MatchDocument SaveFormEdit(int index, string text, TrayPreferences preferences)
+    {
+        return SaveStaged(StageFormEdit(index, text), preferences);
+    }
+
+    internal MatchDocument StageFormEdit(int index, string text)
     {
         var next = Updated(text);
         CheckRows(next, Phrases.Count, index, 0);
-        Commit(this, next, InOrder(next, -1), preferences);
         return next;
     }
 
     internal MatchDocument SaveYaml(string text, TrayPreferences preferences)
     {
         var next = Updated(text);
+        return SaveStaged(next, preferences, MapEntries(next, true));
+    }
+
+    internal MatchDocument SaveStaged(MatchDocument next, TrayPreferences preferences, Dictionary<string, string> keys = null)
+    {
+        if (next.Path != Path || next.Issue != null || next.IsNew)
+            throw new InvalidOperationException("The draft is not valid for this file.");
+        Commit(this, next, keys ?? InOrder(next, -1), preferences);
+        return next;
+    }
+
+    internal Dictionary<string, string> MapEntries(MatchDocument next, bool fromYaml)
+    {
+        if (!fromYaml) return InOrder(next, -1);
         var remap = new Dictionary<string, string>(StringComparer.Ordinal);
         if (Yaml != null)
         {
@@ -190,8 +235,34 @@ internal sealed class MatchDocument
             MapUnique(before, after, remap, phrase => phrase.Label, phrase => phrase.Label);
             foreach (var phrase in before.Values) remap[phrase.ColorKey] = null;
         }
-        Commit(this, next, remap, preferences);
-        return next;
+        return remap;
+    }
+
+    internal string TriggerWarning(MatchDocument next)
+    {
+        // Check only newly introduced occurrences, so an unrelated edit doesn't flag old conflicts.
+        var existing = Phrases.SelectMany(p => p.TypedTriggers).ToLookup(t => t, StringComparer.Ordinal);
+        var proposed = next.Phrases.SelectMany(p => p.TypedTriggers, (p, trigger) => new { p, trigger })
+            .ToLookup(item => item.trigger, item => item.p, StringComparer.Ordinal);
+        var added = proposed.Where(group => group.Count() > existing[group.Key].Count()).ToList();
+        if (added.Count == 0) return null;
+        var other = Catalog.Load(Root).Phrases
+            .Where(p => !String.Equals(p.SourcePath, Path, StringComparison.OrdinalIgnoreCase))
+            .SelectMany(p => p.TypedTriggers, (p, trigger) => new { p, trigger })
+            .ToLookup(item => item.trigger, item => item.p, StringComparer.Ordinal);
+        var warnings = new List<string>();
+        foreach (var group in added)
+        {
+            var matches = group.Concat(other[group.Key]).ToList();
+            if (matches.Count < 2) continue;
+            warnings.Add("“" + group.Key + "”  " + String.Join(" / ", matches.Take(3)
+                .Select(p => p.Label + " (" + p.File + ", line " + p.SourceLine + ")")) +
+                (matches.Count > 3 ? " …" : ""));
+        }
+        if (warnings.Count == 0) return null;
+        return "These triggers occur more than once in the match library.\n\n" +
+            String.Join("\n", warnings.Take(6)) + (warnings.Count > 6 ? "\n…" : "") +
+            "\n\nSave with duplicate triggers?";
     }
 
     static void MapUnique(Dictionary<int, MatchPhrase> before, Dictionary<int, MatchPhrase> after,
@@ -209,7 +280,7 @@ internal sealed class MatchDocument
         }
     }
 
-    MatchDocument Updated(string text)
+    internal MatchDocument Updated(string text)
     {
         byte[] bytes = encoding.GetPreamble().Concat(encoding.GetBytes(text)).ToArray();
         var next = new MatchDocument(Root, Path, bytes, encoding, text);
@@ -244,6 +315,7 @@ internal sealed class MatchDocument
         {
             Stage(changes, oldSource, source);
             if (oldDestination != null) Stage(changes, oldDestination, destination);
+            foreach (var change in changes) change.BackUp();
             foreach (var change in changes) change.Apply();
             if (preferences != null && preferences.HasEntrySettings &&
                 (remap.Any(pair => pair.Key != pair.Value) || previousScope != null))
@@ -308,6 +380,11 @@ internal sealed class MatchDocument
                 ownsTemp = true;
                 stream.Write(after.original, 0, after.original.Length);
             }
+        }
+
+        internal void BackUp()
+        {
+            if (before.original != null) MatchBackups.Create(before.Path, before.original);
         }
 
         internal void Apply()

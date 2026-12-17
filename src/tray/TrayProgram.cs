@@ -65,7 +65,7 @@ internal sealed class TrayContext : ApplicationContext
     readonly Control dispatcher = new Control();
     readonly TrayPreferences preferences = new TrayPreferences(TrayProgram.TrayPreferencesFile);
     readonly PhraseColors colors;
-    readonly PhraseActions actions = new PhraseActions();
+    readonly PhraseActions actions;
     readonly List<PhraseTextForm> workingCopies = new List<PhraseTextForm>();
     readonly NotifyIcon tray;
     readonly TrayBrowseMenu menu;
@@ -85,12 +85,15 @@ internal sealed class TrayContext : ApplicationContext
         trayIcon = new Icon(icon, SystemInformation.SmallIconSize);
         colors = new PhraseColors(preferences);
         catalog = new CatalogSession(folder);
-        picker = new PickerForm(catalog, colors, preferences, actions, ChooseFolder, OpenTextEditor, OpenMatchEditor) { Icon = icon };
+        actions = new PhraseActions(RecordUse);
+        picker = new PickerForm(catalog, colors, preferences, actions, ChooseFolder,
+            (phrase, caret) => OpenTextEditor(phrase, caret, picker.Destination), OpenMatchEditor, CreateFromClipboard,
+            ConfigureSettings, OpenYaml) { Icon = icon };
         shortcut = new PickerHotkey(ShowPicker, preferences.Shortcut);
         menu = new TrayBrowseMenu(colors, preferences, SaveMenuLayout, OpenSearchFromMenu,
             () => dispatcher.BeginInvoke((Action)ChooseFolder), catalog.Reload, RequestExit, UseFromMenu,
             (phrase, choice) => SaveColor(() => colors.Set(phrase, choice)),
-            (category, choice) => SaveColor(() => colors.Set(category, choice)), OpenYaml, OpenTextEditor,
+            (category, choice) => SaveColor(() => colors.Set(category, choice)), OpenYaml, (phrase, caret) => OpenTextEditor(phrase, caret, menuTarget),
             () => dispatcher.BeginInvoke((Action)ConfigurePreview), (phrase) =>
             {
                 var target = menuTarget;
@@ -100,7 +103,7 @@ internal sealed class TrayContext : ApplicationContext
                 var target = menuTarget;
                 dispatcher.BeginInvoke((Action)(() => picker.OpenFolderSearch(folderToSearch, target)));
             }, () => dispatcher.BeginInvoke((Action)ConfigureSettings),
-            () => dispatcher.BeginInvoke((Action)OpenHelp), OpenMatchEditor);
+            () => dispatcher.BeginInvoke((Action)OpenHelp), OpenMatchEditor, CreateFromClipboard);
         UpdateMenuShortcut();
         menu.Opening += (sender, args) =>
         {
@@ -114,6 +117,10 @@ internal sealed class TrayContext : ApplicationContext
         UpdateTrayMenuButton();
         tray.MouseClick += HandleTrayClick;
         tray.Visible = true;
+        if (!shortcut.Registered && shortcut.Combination != Keys.None)
+            Notify(PickerHotkey.Display(shortcut.Combination) + " is unavailable. Choose another shortcut in Settings.", ToolTipIcon.Warning);
+        else if (shortcut.Registered && preferences.RejectedShortcut)
+            Notify("The saved shortcut is no longer allowed. Using " + PickerHotkey.Display(shortcut.Combination) + " instead.", ToolTipIcon.Warning);
         catalog.Start();
     }
 
@@ -213,31 +220,76 @@ internal sealed class TrayContext : ApplicationContext
         dispatcher.BeginInvoke((Action)(async () => await ApplyPhrase(phrase, target, paste)));
     }
 
-    void OpenTextEditor(MatchPhrase phrase, int caret)
+    void RecordUse(MatchPhrase phrase)
+    {
+        try { preferences.Remember(phrase); }
+        catch (IOException) { Notify("Could not save recent history.", ToolTipIcon.Warning); }
+        catch (UnauthorizedAccessException) { Notify("Could not write recent history.", ToolTipIcon.Warning); }
+        if (picker.Visible) dispatcher.BeginInvoke((Action)picker.RefreshPreferences);
+    }
+
+    void OpenTextEditor(MatchPhrase phrase, int caret, PasteTarget target)
     {
         dispatcher.BeginInvoke((Action)(() =>
         {
-            var editor = new PhraseTextForm(phrase, caret, OpenYaml, catalog.ScheduleReload, preferences);
+            var editor = new PhraseTextForm(phrase, caret, OpenYaml, catalog.ScheduleReload, preferences,
+                (copy, owner) => actions.Use(copy, target, true, owner));
             workingCopies.Add(editor);
             editor.FormClosed += (s, e) => workingCopies.Remove(editor);
             editor.Show();
         }));
     }
 
-    void OpenMatchEditor(MatchPhrase phrase)
+    void CreateFromClipboard()
     {
         dispatcher.BeginInvoke((Action)(() =>
         {
-            if (matchEditor == null)
+            string text;
+            try { text = Clipboard.GetText(TextDataFormat.UnicodeText); }
+            catch (ExternalException) { Notify("The clipboard is busy. Try again.", ToolTipIcon.Warning); return; }
+            if (String.IsNullOrWhiteSpace(text))
             {
-                matchEditor = new MatchEditorForm(catalog, preferences) { Icon = icon };
-                matchEditor.FormClosed += (s, e) => matchEditor = null;
+                Notify("Copy some text before creating a phrase.", ToolTipIcon.Info);
+                return;
             }
-            matchEditor.OpenTarget(phrase);
-            if (!matchEditor.Visible) matchEditor.Show();
-            if (matchEditor.WindowState == FormWindowState.Minimized) matchEditor.WindowState = FormWindowState.Normal;
-            matchEditor.Activate();
+            showingDialog = true;
+            try
+            {
+                using (var dialog = new OpenFileDialog {
+                    Title = "Choose a match file or enter a new filename for the clipboard phrase",
+                    InitialDirectory = catalog.DirectoryPath, FileName = "base.yml",
+                    Filter = "YAML (*.yml;*.yaml)|*.yml;*.yaml", DefaultExt = "yml",
+                    AddExtension = true, CheckFileExists = false, CheckPathExists = true })
+                {
+                    if (dialog.ShowDialog(picker.Visible ? (Control)picker : dispatcher) == DialogResult.OK)
+                        ShowEditor(editor => editor.OpenClipboardDraft(dialog.FileName, text));
+                }
+            }
+            finally { showingDialog = false; }
         }));
+    }
+
+    void OpenMatchEditor(MatchPhrase phrase)
+    {
+        dispatcher.BeginInvoke((Action)(() => ShowEditor(editor => editor.OpenTarget(phrase))));
+    }
+
+    void ShowEditor(Func<MatchEditorForm, bool> open)
+    {
+        if (matchEditor == null)
+        {
+            matchEditor = new MatchEditorForm(catalog, preferences) { Icon = icon };
+            matchEditor.FormClosed += (s, e) => matchEditor = null;
+        }
+        if (!open(matchEditor) && !matchEditor.Visible)
+        {
+            matchEditor.Dispose();
+            matchEditor = null;
+            return;
+        }
+        if (!matchEditor.Visible) matchEditor.Show();
+        if (matchEditor.WindowState == FormWindowState.Minimized) matchEditor.WindowState = FormWindowState.Normal;
+        matchEditor.Activate();
     }
 
     void OpenYaml(MatchPhrase phrase)

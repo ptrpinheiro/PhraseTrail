@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-internal sealed class PickerForm : Form
+internal sealed partial class PickerForm : Form
 {
     const string RowDragFormat = "PhraseTrail.Row";
 
@@ -23,16 +23,15 @@ internal sealed class PickerForm : Form
     readonly Label status = new Label { AutoSize = true, AutoEllipsis = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
     readonly Button paste = new Button { Text = "&Paste", AutoSize = true };
     readonly Button copy = new Button { Text = "&Copy", AutoSize = true };
-    readonly Button edit = new Button { Text = "&Edit text…", AutoSize = true };
-    readonly Button editMatchButton = new Button { Text = "Espanso en&try…", AutoSize = true };
+    readonly Button edit = new Button { Text = "&Edit ▾", AutoSize = true };
     readonly Button library = new Button { Text = "&Library", AutoSize = true };
     readonly Button pinned = new Button { Text = "P&inned", AutoSize = true };
+    readonly Button recent = new Button { Text = "Recent", AutoSize = true };
+    readonly Button fromClipboard = new Button { Text = "New from clipboard…", AutoSize = true };
     readonly Button pin = new Button { Text = "Pi&n", AutoSize = true };
     readonly Button back = new Button { Text = "&Back", AutoSize = true };
     readonly Button up = new Button { Text = "&Up", AutoSize = true };
     readonly Button clear = new Button { Text = "Clear", AutoSize = true };
-    readonly Button choose = new Button { Text = "Match &folder…", AutoSize = true };
-    readonly Button reload = new Button { Text = "&Reload", AutoSize = true };
     readonly Button issues = new Button { Text = "View &issues", AutoSize = true, Visible = false };
     readonly ContextMenuStrip itemMenu = new ContextMenuStrip();
     readonly ToolTip tips = new ToolTip();
@@ -40,17 +39,21 @@ internal sealed class PickerForm : Form
     readonly TrayPreferences preferences;
     readonly PhraseActions actions;
     readonly Timer searchDelay = new Timer { Interval = 50 };
+    enum ViewMode { Folder, Pinned, Recent }
+    ViewMode mode, breadcrumbMode;
+    bool CollectionView { get { return mode != ViewMode.Folder; } }
+    internal PasteTarget Destination { get { return target; } }
+    string displayedQuery = "";
     sealed class ViewState
     {
         internal string FolderPath, Query, SelectedKey, TopKey;
-        internal bool Pinned;
+        internal ViewMode Mode;
     }
 
     readonly List<ViewState> history = new List<ViewState>();
     string historyLibrary;
     string renameSelection, renamedScopePath;
     CatalogFolder breadcrumbFolder;
-    bool breadcrumbPinned;
     Catalog catalog;
     CatalogFolder scope;
     List<PickerRow> rows = new List<PickerRow>();
@@ -63,66 +66,26 @@ internal sealed class PickerForm : Form
     readonly Label moveHint = new Label { AutoSize = true, Anchor = AnchorStyles.Left };
     int phraseCount, folderCount, filterRevision, settingsRevision;
     PasteTarget target;
-    bool showingPinned, searching, updatingRows, filtering, applying;
+    bool searching, updatingRows, filtering, applying;
 
     internal PickerForm(CatalogSession session, PhraseColors colors, TrayPreferences preferences, PhraseActions phraseActions, Action chooseFolder,
-        Action<MatchPhrase, int> editText, Action<MatchPhrase> editMatch = null)
+        Action<MatchPhrase, int> editText, Action<MatchPhrase> editMatch = null, Action createFromClipboard = null,
+        Action configureSettings = null, Action<MatchPhrase> openYaml = null)
     {
         this.session = session;
         this.preferences = preferences;
+        pickerColors = colors;
         actions = phraseActions;
         Text = TrayProgram.Name;
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
-        MinimumSize = new Size(560, 390);
-        ClientSize = new Size(820, 475);
+        MinimumSize = new Size(680, 400);
+        ClientSize = new Size(1020, 570);
         StartPosition = FormStartPosition.CenterScreen;
         Font = SystemFonts.MessageBoxFont;
+        heading = new Font(Font, FontStyle.Bold);
+        BuildLayout(chooseFolder, createFromClipboard, configureSettings, editText, editMatch, openYaml);
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12),
-            ColumnCount = 1, RowCount = 6 };
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var searchRow = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 5 };
-        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        searchRow.Controls.Add(new Label { Text = "&Search phrases", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
-        searchRow.Controls.Add(search, 1, 0);
-        searchRow.Controls.Add(clear, 2, 0);
-        searchRow.Controls.Add(reload, 3, 0);
-        searchRow.Controls.Add(choose, 4, 0);
-        layout.Controls.Add(searchRow, 0, 0);
-
-        var navigation = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 5 };
-        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        navigation.Controls.Add(library, 0, 0);
-        navigation.Controls.Add(pinned, 1, 0);
-        navigation.Controls.Add(up, 2, 0);
-        navigation.Controls.Add(back, 3, 0);
-        navigation.Controls.Add(location, 0, 1);
-        navigation.SetColumnSpan(location, 5);
-        location.LinkClicked += async (sender, e) => await Navigate((CatalogFolder)e.Link.LinkData);
-        back.Click += async (sender, e) => await GoBack();
-        layout.Controls.Add(navigation, 0, 1);
-
-        var browser = new SplitContainer { Dock = DockStyle.Fill, Size = new Size(790, 365), SplitterDistance = 400,
-            Panel1MinSize = 160, Panel2MinSize = 200 };
-        var previewPane = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
-        previewPane.RowStyles.Add(new RowStyle(SizeType.Absolute, Font.Height + 9));
-        previewPane.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        previewPane.Controls.Add(previewTitle, 0, 0);
-        previewPane.Controls.Add(preview, 0, 1);
         results.Columns.Add("Name", 375);
         results.Columns.Add("Folder", 0);
         results.SmallImageList = colors.Images;
@@ -135,69 +98,37 @@ internal sealed class PickerForm : Form
                 e.Item = new ListViewItem(new[] { "────────────────────────", "" }) { ForeColor = SystemColors.GrayText };
                 return;
             }
-            string star = !showingPinned && pinKeys.Contains(row.Key) ? "★  " : "";
+            string star = mode != ViewMode.Pinned && pinKeys.Contains(row.Key) ? "★  " : "";
             if (row.Folder != null)
             {
-                string parent = showingPinned ? DisplayPath(row.Folder.Parent, true) : "";
-                e.Item = new ListViewItem(new[] { "›  " + star + preferences.FolderName(row.Folder), parent }, colors.IndexFor(row.Folder)) {
+                string parent = CollectionView ? DisplayPath(row.Folder.Parent, true) : "";
+                e.Item = new ListViewItem(new[] { "›  " + star + preferences.FolderName(row.Folder), parent }, colors.FolderImage(row.Folder)) {
                     ToolTipText = DisplayPath(row.Folder)
                 };
                 return;
             }
 
             var phrase = row.Phrase;
-            string folder = searching || showingPinned ? DisplayPath(phrase.Category, true) : "";
+            string folder = searching || CollectionView ? DisplayPath(phrase.Category, true) : "";
             e.Item = new ListViewItem(new[] { star + phrase.Label, folder }, colors.IndexFor(phrase)) {
                 ToolTipText = DisplayPath(phrase.Category),
                 ForeColor = phrase.Unavailable == null ? SystemColors.WindowText : SystemColors.GrayText
             };
         };
         results.Resize += (s, e) => ResizeColumns();
-        browser.Panel1.Controls.Add(results);
-        browser.Panel2.Controls.Add(previewPane);
-        layout.Controls.Add(browser, 0, 2);
-
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft,
-            WrapContents = false };
-        buttons.Controls.Add(paste);
-        buttons.Controls.Add(copy);
-        editMatchButton.Visible = editMatch != null;
-        buttons.Controls.Add(editMatchButton);
-        buttons.Controls.Add(edit);
-        buttons.Controls.Add(pin);
-        buttons.Controls.Add(issues);
-        var organize = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4 };
-        organize.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        organize.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        organize.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        organize.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        organize.Controls.Add(moveUp, 0, 0);
-        organize.Controls.Add(moveDown, 1, 0);
-        organize.Controls.Add(separator, 2, 0);
-        organize.Controls.Add(moveHint, 3, 0);
         separator.Click += (s, e) => ChangeSeparator();
-        layout.Controls.Add(organize, 0, 3);
-        layout.Controls.Add(buttons, 0, 4);
-        layout.Controls.Add(status, 0, 5);
         moveUp.Click += (s, e) => MoveRow(SelectedIndex, SelectedIndex - 1);
         moveDown.Click += (s, e) => MoveRow(SelectedIndex, SelectedIndex + 1);
-        Controls.Add(layout);
 
         search.TextChanged += (s, e) => QueueFilter();
         searchDelay.Tick += async (s, e) => await Filter();
         clear.Click += (s, e) => { search.Clear(); search.Focus(); };
         library.Click += async (s, e) => await Navigate(catalog.Root);
-        pinned.Click += async (s, e) =>
-        {
-            RememberView();
-            showingPinned = true;
-            search.Clear();
-            await Filter("");
-            results.Focus();
-        };
+        pinned.Click += async (s, e) => await OpenCollection(ViewMode.Pinned);
+        recent.Click += async (s, e) => await OpenCollection(ViewMode.Recent);
         up.Click += async (s, e) => await GoUp();
         pin.Click += async (s, e) => await TogglePin();
-        ConfigureItemMenu();
+        ConfigureItemMenu(editText, editMatch);
         results.SelectedIndexChanged += (s, e) => { if (!updatingRows) UpdateSelection(); };
         results.MouseDown += (s, e) =>
         {
@@ -237,24 +168,11 @@ internal sealed class PickerForm : Form
         };
         paste.Click += async (s, e) => await UsePhrase(true);
         copy.Click += async (s, e) => await UsePhrase(false);
-        edit.Click += (s, e) =>
-        {
-            var phrase = SelectedPhrase;
-            if (phrase != null) editText(phrase, 0);
-        };
         preview.MouseClick += (s, e) =>
         {
             if (e.Button == MouseButtons.Left && edit.Enabled && preview.ClientRectangle.Contains(e.Location))
                 editText(SelectedPhrase, PhraseTextForm.CaretFromPreview(preview, e.Location));
         };
-        editMatchButton.Click += (s, e) =>
-        {
-            var phrase = SelectedPhrase;
-            if (phrase != null && editMatch != null) editMatch(phrase);
-        };
-        tips.SetToolTip(editMatchButton, "Edit this entry in the Espanso Editor");
-        reload.Click += (s, e) => session.Reload();
-        choose.Click += (s, e) => chooseFolder();
         issues.Click += (s, e) => MessageBox.Show(this, String.Join(Environment.NewLine, session.Current.Issues.Take(12)) +
             (session.Current.Issues.Count > 12 ? Environment.NewLine + "…" : ""), "Match folder issues", MessageBoxButtons.OK, MessageBoxIcon.Information);
         tips.SetToolTip(paste, "Paste at the previous cursor (Enter)");
@@ -268,9 +186,10 @@ internal sealed class PickerForm : Form
     internal void RefreshColors()
     {
         results.Invalidate();
+        RebuildTree();
     }
 
-    void ConfigureItemMenu()
+    void ConfigureItemMenu(Action<MatchPhrase, int> editText, Action<MatchPhrase> editMatch)
     {
         var pinItem = new ToolStripMenuItem();
         var containing = new ToolStripMenuItem("Open containing folder", null, async (s, e) => await GoToPhrase(SelectedPhrase));
@@ -281,8 +200,8 @@ internal sealed class PickerForm : Form
         });
         var pasteItem = new ToolStripMenuItem("Paste at cursor", null, async (s, e) => await UsePhrase(true));
         var copyItem = new ToolStripMenuItem("Copy to clipboard", null, async (s, e) => await UsePhrase(false));
-        var editItem = new ToolStripMenuItem("Edit text…", null, (s, e) => edit.PerformClick());
-        var editMatchItem = new ToolStripMenuItem("Espanso entry…", null, (s, e) => editMatchButton.PerformClick());
+        var editItem = new ToolStripMenuItem("Edit text…", null, (s, e) => { if (SelectedPhrase != null) editText(SelectedPhrase, 0); });
+        var editMatchItem = new ToolStripMenuItem("Espanso entry…", null, (s, e) => { if (editMatch != null && SelectedPhrase != null) editMatch(SelectedPhrase); });
         var rename = new ToolStripMenuItem("Rename…", null, async (s, e) => await RenameSelected()) { ShortcutKeyDisplayString = "F2" };
         var explorer = new ToolStripMenuItem("Open in File Explorer", null, (s, e) => OpenInExplorer());
         var phraseSeparator = new ToolStripSeparator();
@@ -306,17 +225,17 @@ internal sealed class PickerForm : Form
             if (row == null || filtering || applying) { e.Cancel = true; return; }
             searchFolder.Visible = row.Folder != null;
             pasteItem.Visible = copyItem.Visible = editItem.Visible = phraseSeparator.Visible = row.Phrase != null;
-            editMatchItem.Visible = row.Phrase != null && editMatchButton.Visible;
+            editMatchItem.Visible = row.Phrase != null && editMatch != null;
             pasteItem.Enabled = paste.Enabled;
             copyItem.Enabled = copy.Enabled;
             editItem.Enabled = edit.Enabled;
-            editMatchItem.Enabled = editMatchButton.Enabled;
+            editMatchItem.Enabled = edit.Enabled;
             move.Enabled = CanReorder;
             containing.Visible = row.Phrase != null;
             pinItem.Visible = !row.IsSeparator;
             rename.Visible = explorer.Visible = !row.IsSeparator;
             rename.Enabled = !session.Loading && (row.Folder != null || row.Phrase != null && row.Phrase.RenameSource != null);
-            separatorItem.Enabled = !searching;
+            separatorItem.Enabled = !searching && mode != ViewMode.Recent;
             separatorItem.Text = row.IsSeparator ? "Remove separator" : "Add separator below";
             pinItem.Text = pinKeys.Contains(row.Key) ? "Unpin" : "Pin";
             first.Enabled = earlier.Enabled = CanReorder && SelectedIndex > 0;
@@ -391,6 +310,7 @@ internal sealed class PickerForm : Form
             if (displayNameChanged)
             {
                 breadcrumbFolder = null;
+                RebuildTree();
                 await Filter(row.Key);
             }
             else if (renameSelection != null) session.Reload();
@@ -414,8 +334,8 @@ internal sealed class PickerForm : Form
         return LibraryLocations.AtOrBelow(path, oldPath) ? newPath + path.Substring(oldPath.Length) : path;
     }
 
-    bool CanReorder { get { return !filtering && !searching && !applying && rows.Count > 1; } }
-    string OrderScope { get { return showingPinned ? TrayPreferences.PinnedScope : scope.ColorKey ?? catalog.LibraryKey; } }
+    bool CanReorder { get { return mode != ViewMode.Recent && !filtering && !searching && !applying && rows.Count > 1; } }
+    string OrderScope { get { return mode == ViewMode.Pinned ? TrayPreferences.PinnedScope : scope.ColorKey ?? catalog.LibraryKey; } }
 
     int DropIndex(DragEventArgs args)
     {
@@ -445,7 +365,7 @@ internal sealed class PickerForm : Form
     void ChangeSeparator()
     {
         var row = Selected;
-        if (row == null || filtering || searching || applying) return;
+        if (row == null || mode == ViewMode.Recent || filtering || searching || applying) return;
         var next = new List<PickerRow>(rows);
         int index = SelectedIndex;
         if (row.IsSeparator)
@@ -465,6 +385,7 @@ internal sealed class PickerForm : Form
     {
         if (!SaveSettings(() => PickerRow.SaveOrder(preferences, OrderScope, next, removedKey))) return;
         ShowRows(next, selectedKey);
+        if (!CollectionView) RebuildTree();
         UpdateSelection();
         results.Focus();
     }
@@ -491,12 +412,18 @@ internal sealed class PickerForm : Form
         return false;
     }
 
+    [DllImport("user32")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32")] static extern bool ShowWindow(IntPtr window, int command);
+    const int SW_SHOW = 5;
+
     internal void OpenFor(PasteTarget destination)
     {
         if (applying || actions.Busy) return;
         if (!Visible || destination != null) target = destination;
         if (!Visible) Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        // A hidden process launch can suppress the first Show while WinForms reports Visible.
+        if (!IsWindowVisible(Handle)) ShowWindow(Handle, SW_SHOW);
         Activate();
         search.Focus();
         search.SelectAll();
@@ -525,6 +452,7 @@ internal sealed class PickerForm : Form
             renamedScopePath = renameSelection = null;
             catalog = session.Current;
             scope = ResolveFolder(path);
+            RebuildTree();
             issues.Visible = catalog.Issues.Count != 0;
             tips.SetToolTip(status, session.DirectoryPath);
             await Filter(selectedKey);
@@ -564,7 +492,7 @@ internal sealed class PickerForm : Form
         if (scope == null) return;
         var top = results.VirtualListSize > 0 ? results.TopItem : null;
         if (history.Count == 100) history.RemoveAt(0);
-        history.Add(new ViewState { FolderPath = scope.Path, Query = search.Text, Pinned = showingPinned,
+        history.Add(new ViewState { FolderPath = scope.Path, Query = search.Text, Mode = mode,
             SelectedKey = Selected == null ? "" : Selected.Key, TopKey = top == null ? "" : rows[top.Index].Key });
     }
 
@@ -574,7 +502,7 @@ internal sealed class PickerForm : Form
         var previous = history[history.Count - 1];
         history.RemoveAt(history.Count - 1);
         scope = ResolveFolder(previous.FolderPath);
-        showingPinned = previous.Pinned;
+        mode = previous.Mode;
         search.Text = previous.Query;
         int revision = filterRevision + 1;
         await Filter(previous.SelectedKey);
@@ -605,11 +533,16 @@ internal sealed class PickerForm : Form
 
     void UpdateBreadcrumbs()
     {
-        if (breadcrumbFolder == scope && breadcrumbPinned == showingPinned && location.Text.Length > 0) return;
+        if (breadcrumbFolder == scope && breadcrumbMode == mode && location.Text.Length > 0) return;
         breadcrumbFolder = scope;
-        breadcrumbPinned = showingPinned;
+        breadcrumbMode = mode;
         location.Links.Clear();
-        if (showingPinned || scope == null) { location.Text = showingPinned ? "Pinned" : "Library"; location.Links.Clear(); return; }
+        if (CollectionView || scope == null)
+        {
+            location.Text = mode == ViewMode.Recent ? "Recent" : mode == ViewMode.Pinned ? "Pinned" : "Library";
+            location.Links.Clear();
+            return;
+        }
         var trail = new Stack<CatalogFolder>();
         for (var folder = scope; folder != null; folder = folder.Parent) trail.Push(folder);
         var names = trail.Select(folder => folder.Parent == null ? "Library" : preferences.FolderName(folder)).ToArray();
@@ -638,20 +571,29 @@ internal sealed class PickerForm : Form
         await Navigate(current.Category, current.ColorKey);
     }
 
-    async Task Navigate(CatalogFolder folder, string selectedKey = "")
+    async Task OpenCollection(ViewMode collection)
     {
-        if (applying || (!showingPinned && folder == scope && search.TextLength == 0 && selectedKey.Length == 0)) return;
         RememberView();
-        showingPinned = false;
+        mode = collection;
+        search.Clear();
+        await Filter("");
+        results.Focus();
+    }
+
+    async Task Navigate(CatalogFolder folder, string selectedKey = "", bool fromTree = false)
+    {
+        if (applying || (!CollectionView && folder == scope && search.TextLength == 0 && selectedKey.Length == 0)) return;
+        RememberView();
+        mode = ViewMode.Folder;
         scope = folder;
         search.Clear();
         await Filter(selectedKey);
-        results.Focus();
+        if (!fromTree) results.Focus();
     }
 
     Task GoUp()
     {
-        return showingPinned || scope == null || scope.Parent == null
+        return CollectionView || scope == null || scope.Parent == null
             ? Task.FromResult(0) : Navigate(scope.Parent, scope.ColorKey);
     }
 
@@ -683,9 +625,10 @@ internal sealed class PickerForm : Form
         var pinnedOrder = preferences.OrderFor(TrayPreferences.PinnedScope);
         Func<CatalogFolder, string> renamedPath = hasQuery && preferences.HasFolderNames ? (Func<CatalogFolder, string>)(item => DisplayPath(item)) : null;
         List<PickerRow> next;
-        if (showingPinned)
+        if (CollectionView)
         {
-            next = PickerRow.PinnedRows(snapshot, pinnedOrder, query, renamedPath);
+            var order = mode == ViewMode.Recent ? preferences.Recent(snapshot.LibraryKey) : pinnedOrder;
+            next = PickerRow.SavedRows(snapshot, order, query, renamedPath);
         }
         else if (hasQuery)
         {
@@ -701,7 +644,8 @@ internal sealed class PickerForm : Form
         filtering = false;
         searching = hasQuery;
         pinKeys = new HashSet<string>(pinnedOrder, StringComparer.Ordinal);
-        if (selectedKey == null && Selected != null) selectedKey = Selected.Key;
+        if (selectedKey == null && Selected != null && displayedQuery == query) selectedKey = Selected.Key;
+        displayedQuery = query;
         ShowRows(next, selectedKey);
         UpdateSelection();
     }
@@ -737,14 +681,10 @@ internal sealed class PickerForm : Form
     void UpdateSelection()
     {
         var phrase = SelectedPhrase;
-        previewTitle.Text = phrase == null ? "Phrase preview" : phrase.Label;
-        tips.SetToolTip(previewTitle, phrase == null ? null : phrase.Label);
-        tips.SetToolTip(preview, phrase == null ? null : "Click to edit or copy part of the phrase.");
-        string text = phrase == null ? "" : phrase.Template.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n");
-        if (preview.Text != text) preview.Text = text;
-
+        UpdatePreview(phrase);
+        SyncTreeSelection();
         UpdateBreadcrumbs();
-        tips.SetToolTip(location, showingPinned || scope == null ? null : DisplayPath(scope));
+        tips.SetToolTip(location, CollectionView || scope == null ? null : DisplayPath(scope));
         if (session.Loading && session.Current.Phrases.Count == 0)
             status.Text = "Loading phrases…";
         else if (session.Current.Phrases.Count == 0 && session.Current.Issues.Count != 0)
@@ -752,7 +692,8 @@ internal sealed class PickerForm : Form
         else if (phrase != null && phrase.Unavailable != null)
             status.Text = phrase.Unavailable;
         else if (rows.Count == 0)
-            status.Text = searching ? "No matches." : showingPinned ? "Pin phrases or folders to see them here." : "This folder is empty.";
+            status.Text = searching ? "No matches." : mode == ViewMode.Recent ? "Copy or paste a phrase to see it here." :
+                mode == ViewMode.Pinned ? "Pin phrases or folders to see them here." : "This folder is empty.";
         else if (folderCount > 0)
             status.Text = String.Format("{0} {1}, {2} {3}", folderCount, folderCount == 1 ? "folder" : "folders",
                 phraseCount, phraseCount == 1 ? "phrase" : "phrases");
@@ -768,30 +709,32 @@ internal sealed class PickerForm : Form
         bool available = !filtering && !applying && !actions.Busy && phrase != null && phrase.Unavailable == null;
         paste.Enabled = available;
         copy.Enabled = available;
-        edit.Enabled = editMatchButton.Enabled = !filtering && !applying && phrase != null;
+        edit.Enabled = !filtering && !applying && phrase != null;
         moveUp.Enabled = CanReorder && SelectedIndex > 0;
         moveDown.Enabled = CanReorder && SelectedIndex >= 0 && SelectedIndex < rows.Count - 1;
-        moveHint.Text = !String.IsNullOrWhiteSpace(search.Text) ? "Clear search to move phrases and folders." :
-            "Click to select. Double-click to open a folder. Drag or use Ctrl+↑ / Ctrl+↓ to reorder.";
-        separator.Enabled = !filtering && !searching && !applying && row != null;
+        moveHint.Text = mode == ViewMode.Recent ? "Most recently used first." :
+            !String.IsNullOrWhiteSpace(search.Text) ? "Clear search to move phrases and folders." :
+            "Drag or use Ctrl+↑ / Ctrl+↓ to reorder.";
+        separator.Enabled = mode != ViewMode.Recent && !filtering && !searching && !applying && row != null;
         separator.Text = row != null && row.IsSeparator ? "Remove separator" : "Add separator";
         tips.SetToolTip(separator, row != null && row.IsSeparator ? "Remove the selected separator" : "Insert a separator below the selected row");
         pin.Enabled = !filtering && !applying && row != null && !row.IsSeparator;
         pin.Text = row != null && pinKeys.Contains(row.Key) ? "&Unpin" : "Pi&n";
-        library.Enabled = !applying && (showingPinned || (scope != null && scope.Parent != null));
-        pinned.Enabled = !applying && scope != null && !showingPinned;
+        library.Enabled = !applying && (CollectionView || (scope != null && scope.Parent != null));
+        pinned.Enabled = !applying && scope != null && mode != ViewMode.Pinned;
+        recent.Enabled = !applying && scope != null && mode != ViewMode.Recent;
+        fromClipboard.Enabled = !applying && !actions.Busy;
         back.Enabled = !applying && history.Count > 0;
-        up.Enabled = !applying && !showingPinned && scope != null && scope.Parent != null;
+        up.Enabled = !applying && !CollectionView && scope != null && scope.Parent != null;
         clear.Enabled = !applying && search.TextLength != 0;
-        reload.Enabled = !session.Loading && !applying;
-        choose.Enabled = !applying;
+        folders.Enabled = settings.Enabled = more.Enabled = !applying;
     }
 
     void ResizeColumns()
     {
         if (results.Columns.Count != 2) return;
         int width = Math.Max(0, results.ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
-        int folderWidth = searching || showingPinned ? width * 2 / 5 : 0;
+        int folderWidth = searching || CollectionView ? width * 2 / 5 : 0;
         results.Columns[0].Width = width - folderWidth;
         results.Columns[1].Width = folderWidth;
     }
@@ -884,7 +827,12 @@ internal sealed class PickerForm : Form
     {
         if (disposing)
         {
+            if (Visible) SaveLayout();
+            layoutReady = false;
             session.Changed -= RefreshPreferences;
+            editMenu.Dispose();
+            moreMenu.Dispose();
+            heading.Dispose();
             searchDelay.Dispose();
             itemMenu.Dispose();
             tips.Dispose();

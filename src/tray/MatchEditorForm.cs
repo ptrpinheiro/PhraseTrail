@@ -12,6 +12,9 @@ internal sealed class MatchEditorForm : Form
     static readonly string[] TriggerModes = { "", "trigger", "triggers", "regex" };
     readonly CatalogSession session;
     readonly TrayPreferences preferences;
+    readonly Func<string, DialogResult> askToSave;
+    readonly Func<string, bool> allowDuplicates;
+    readonly YamlHighlighter highlighter;
     readonly ComboBox files = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList,
         AccessibleName = "Match file" };
     readonly ListBox matches = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "Matches" };
@@ -33,16 +36,22 @@ internal sealed class MatchEditorForm : Form
         AccessibleName = "Editor status" };
     readonly Button newFile = Command("New file…"), add = Command("New match"), duplicate = Command("Duplicate"),
         move = Command("Move…"), delete = Command("Delete…"), save = Command("Save"), reload = Command("Reload");
-    MatchDocument document;
+    MatchDocument baseline, document;
+    Dictionary<string, string> draftKeys;
     MatchFields initialFields;
     string root, initialYaml, initialBody, initialTriggers, initialTerms;
     int current = -1;
-    bool updating, adding, dirty;
+    bool updating, adding, dirty, tabDirty, clipboardDraft;
 
-    internal MatchEditorForm(CatalogSession session, TrayPreferences preferences)
+    internal MatchEditorForm(CatalogSession session, TrayPreferences preferences, Func<string, DialogResult> askToSave = null,
+        Func<string, bool> allowDuplicates = null)
     {
         this.session = session;
         this.preferences = preferences;
+        this.allowDuplicates = allowDuplicates ?? (warning => MessageBox.Show(this, warning, "Duplicate triggers",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes);
+        this.askToSave = askToSave ?? (file => MessageBox.Show(this, "Save your edits to " + file +
+            " before continuing?", Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question));
         Text = "Espanso Editor · " + TrayProgram.Name;
         Font = SystemFonts.MessageBoxFont;
         AutoScaleDimensions = new SizeF(96, 96);
@@ -55,13 +64,23 @@ internal sealed class MatchEditorForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var top = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3 };
+        var top = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4 };
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.Controls.Add(Heading("&Match file"), 0, 0);
         top.Controls.Add(files, 1, 0);
         top.Controls.Add(newFile, 2, 0);
+        top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var backups = Command("Backups…");
+        backups.Click += (s, e) => Try(() =>
+        {
+            string path = document == null ? MatchBackups.Root : MatchBackups.Folder(document.Path);
+            if (!Directory.Exists(path)) path = MatchBackups.Root;
+            if (!Directory.Exists(path)) { status.Text = "No backups yet. Saving an existing file creates a backup."; return; }
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+        });
+        top.Controls.Add(backups, 3, 0);
         layout.Controls.Add(top, 0, 0);
 
         var middle = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
@@ -98,6 +117,7 @@ internal sealed class MatchEditorForm : Form
         yaml.ScrollBars = RichTextBoxScrollBars.Both;
         source.Padding = new Padding(8);
         source.Controls.Add(yaml);
+        highlighter = new YamlHighlighter(yaml);
 
         var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 2 };
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -115,10 +135,12 @@ internal sealed class MatchEditorForm : Form
 
         files.SelectedIndexChanged += (s, e) => FileSelected();
         matches.SelectedIndexChanged += (s, e) => MatchSelected();
-        tabs.Selecting += (s, e) =>
+        // The departing page still owns its controls here. Merge into memory before switching views.
+        tabs.Deselecting += (s, e) =>
         {
-            if (updating || e.TabPage == tabs.SelectedTab || !(dirty || adding)) return;
-            if (!ConfirmDraft()) e.Cancel = true;
+            if (updating || document == null) return;
+            if (adding && !tabDirty) ShowDocument(baseline, current, guided, false);
+            else if (tabDirty && !Try(StageCurrent, false)) e.Cancel = true;
         };
         tabs.Selected += (s, e) =>
         {
@@ -137,7 +159,11 @@ internal sealed class MatchEditorForm : Form
         formEditor.DraftChanged += MarkDraft;
         newFile.Click += (s, e) => CreateFile();
         add.Click += (s, e) => StartMatch();
-        duplicate.Click += (s, e) => ChangeMatch("Duplicated match.", (file, index) => file.Duplicate(index, preferences), true);
+        duplicate.Click += (s, e) => ChangeMatch("Duplicated match.", (file, index) =>
+        {
+            var next = file.StageDuplicate(index);
+            return CheckTriggers(next) ? file.SaveStaged(next, preferences) : null;
+        }, true);
         move.Click += (s, e) => MoveMatch();
         delete.Click += (s, e) => DeleteMatch();
         save.Click += (s, e) => SaveDraft();
@@ -180,6 +206,24 @@ internal sealed class MatchEditorForm : Form
         });
     }
 
+    internal bool OpenClipboardDraft(string path, string text)
+    {
+        if (String.IsNullOrWhiteSpace(text) || !ConfirmDraft()) return false;
+        string folder = Path.GetFullPath(session.DirectoryPath);
+        return Try(() =>
+        {
+            var next = File.Exists(path) ? MatchDocument.Open(folder, path) : MatchDocument.New(folder, path);
+            if (!next.CanChangeEntries)
+                throw new InvalidOperationException("Choose a YAML file that supports adding matches.");
+            root = folder;
+            ShowDocument(next, 0, guided, true);
+            StartMatch();
+            clipboardDraft = true;
+            body.Text = NormalizeLines(text);
+            status.Text = "Clipboard draft. Enter a label and save to add this phrase to " + next.Relative + ".";
+        });
+    }
+
     internal void MatchFolderChanged()
     {
         root = Path.GetFullPath(session.DirectoryPath);
@@ -199,7 +243,7 @@ internal sealed class MatchEditorForm : Form
             .ThenBy(path => path, StringComparer.CurrentCultureIgnoreCase).ToArray();
     }
 
-    void ShowDocument(MatchDocument next, int index, TabPage startTab, bool refreshFiles)
+    void ShowDocument(MatchDocument next, int index, TabPage startTab, bool refreshFiles, bool staged = false)
     {
         updating = true;
         try
@@ -207,6 +251,7 @@ internal sealed class MatchEditorForm : Form
             bool sameSelection = startTab == tabs.SelectedTab && document != null &&
                 next != null && document.Path == next.Path && index == current;
             document = next;
+            if (!staged) { baseline = next; draftKeys = null; }
             if (refreshFiles) FillFiles();
             matches.Items.Clear();
             if (next != null)
@@ -217,19 +262,26 @@ internal sealed class MatchEditorForm : Form
             }
             current = matches.Items.Count == 0 ? -1 : Math.Min(index, matches.Items.Count - 1);
             matches.SelectedIndex = current;
-            yaml.Text = next == null ? "" : NormalizeLines(next.Text);
+            string content = next == null ? "" : NormalizeLines(next.Text);
+            if (NormalizeLines(yaml.Text) != content) yaml.Text = content;
             initialYaml = NormalizeLines(yaml.Text);
-            tabs.SelectedTab = startTab ?? (next != null && !next.CanChangeEntries ? source : guided);
+            var page = startTab ?? (next != null && !next.CanChangeEntries ? source : guided);
+            if (tabs.SelectedTab != page) tabs.SelectedTab = page;
             FillFields(current < 0 || !next.CanChangeEntries ? null : next.Yaml.FieldsAt(current));
             variableEditor.LoadScope(next == null ? null : next.Yaml, current, sameSelection && startTab == variables);
             formEditor.LoadScope(next == null || !next.CanChangeEntries ? null : next.Yaml,
                 current, sameSelection && startTab == forms);
-            adding = false;
-            dirty = false;
+            adding = clipboardDraft = false;
+            tabDirty = false;
+            dirty = staged && next.Text != baseline.Text;
         }
         finally { updating = false; }
         RefreshCommands();
-        GoToMatch();
+        if (!staged)
+        {
+            if (tabs.SelectedTab == source) highlighter.Highlight();
+            GoToMatch();
+        }
         ShowSelectionStatus();
     }
 
@@ -310,7 +362,7 @@ internal sealed class MatchEditorForm : Form
         else if (tabs.SelectedTab == guided && initialFields != null && initialFields.Replacement == null)
             status.Text = formEditor.HasEditableMatchForm ? "Edit this match’s form in the Forms tab." :
                 "Edit this match’s replacement in the YAML tab.";
-        else status.Text = "";
+        else status.Text = dirty ? "Unsaved edits are shared across all tabs." : "";
     }
 
     void CreateFile()
@@ -372,6 +424,7 @@ internal sealed class MatchEditorForm : Form
         Try(() =>
         {
             var next = change(document, index);
+            if (next == null) return;
             ShowDocument(next, selectLast ? next.Phrases.Count - 1 : index, guided, false);
             Saved(message);
         });
@@ -441,7 +494,7 @@ internal sealed class MatchEditorForm : Form
 
     void GoToMatch()
     {
-        if (tabs.SelectedTab != source || current < 0 || current >= document.Phrases.Count || dirty) return;
+        if (tabs.SelectedTab != source || current < 0 || current >= document.Phrases.Count || tabDirty) return;
         int line = document.Phrases[current].SourceLine - 1;
         int at = yaml.GetFirstCharIndexFromLine(line);
         if (at < 0) return;
@@ -452,11 +505,12 @@ internal sealed class MatchEditorForm : Form
     void MarkDraft()
     {
         if (updating || document == null) return;
-        if (tabs.SelectedTab == source) dirty = NormalizeLines(yaml.Text) != initialYaml;
-        else if (tabs.SelectedTab == variables) dirty = variableEditor.DraftText != document.Text;
-        else if (tabs.SelectedTab == forms) dirty = formEditor.IsDirty(document.Text);
-        else dirty = initialFields != null && (label.Text != initialFields.Label || triggerMode.SelectedIndex != Array.IndexOf(TriggerModes, initialFields.TriggerMode) ||
+        if (tabs.SelectedTab == source) tabDirty = NormalizeLines(yaml.Text) != initialYaml;
+        else if (tabs.SelectedTab == variables) tabDirty = variableEditor.DraftText != document.Text;
+        else if (tabs.SelectedTab == forms) tabDirty = formEditor.IsDirty(document.Text);
+        else tabDirty = initialFields != null && (label.Text != initialFields.Label || triggerMode.SelectedIndex != Array.IndexOf(TriggerModes, initialFields.TriggerMode) ||
                 triggers.Text != initialTriggers || terms.Text != initialTerms || body.Text != initialBody);
+        dirty = tabDirty || document.Text != baseline.Text;
         RefreshCommands();
     }
 
@@ -468,53 +522,83 @@ internal sealed class MatchEditorForm : Form
         yaml.Enabled = hasFile;
         add.Enabled = hasFile && document.CanChangeEntries;
         duplicate.Enabled = move.Enabled = delete.Enabled = SelectedMatch() != null;
-        save.Enabled = hasFile && (dirty || adding || document.IsNew && tabs.SelectedTab == source);
-        reload.Enabled = hasFile && !document.IsNew;
+        save.Enabled = hasFile && (dirty || adding || baseline.IsNew && tabs.SelectedTab == source);
+        reload.Enabled = hasFile && !baseline.IsNew;
         Text = "Espanso Editor · " + TrayProgram.Name + (dirty || adding ? " *" : "");
     }
 
     internal bool ConfirmDraft()
     {
         if (!(dirty || adding)) return true;
-        var result = dirty ? MessageBox.Show(this, "Save your edits to " + document.Relative +
-            " before continuing?", Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question) : DialogResult.No;
+        var result = dirty ? askToSave(document.Relative) : DialogResult.No;
         if (result == DialogResult.Cancel) return false;
         if (result == DialogResult.Yes) return SaveDraft();
-        ShowDocument(document, current, tabs.SelectedTab, false);
+        ShowDocument(baseline, current, tabs.SelectedTab, false);
         return true;
+    }
+
+    void StageCurrent()
+    {
+        var tab = tabs.SelectedTab;
+        int index = current;
+        MatchDocument next;
+        if (tab == source)
+        {
+            next = document.Updated(RestoreLineEndings(document.Text, initialYaml, NormalizeLines(yaml.Text)));
+        }
+        else if (tab == variables) next = document.Updated(variableEditor.DraftText);
+        else if (tab == forms) next = document.StageFormEdit(index, formEditor.DraftText());
+        else
+        {
+            string mode = TriggerModes[triggerMode.SelectedIndex];
+            string[] aliases = mode.Length == 0 ? new string[0] :
+                triggers.Text == initialTriggers && mode == initialFields.TriggerMode ? initialFields.Triggers : ReadLines(triggers.Text);
+            var fields = new MatchFields(label.Text, mode, aliases,
+                terms.Text == initialTerms ? initialFields.SearchTerms : ReadLines(terms.Text),
+                body.Text == initialBody ? initialFields.Replacement : NormalizeLines(body.Text),
+                clipboardDraft && body.Text.Contains("{{"));
+            next = adding ? document.StageAdd(fields) : document.StageEdit(current, fields);
+            if (adding) index = next.Phrases.Count - 1;
+        }
+
+        // Compose each page's identity changes so a guided rename followed by a YAML reorder
+        // still transfers the original pins and colors exactly once, at save time.
+        var keys = document.MapEntries(next, tab == source);
+        if (tab == source && current >= 0)
+        {
+            string active;
+            if (keys.TryGetValue(document.Phrases[current].ColorKey, out active) && active != null)
+                index = next.Phrases.FindIndex(p => p.ColorKey == active);
+        }
+        if (next.Text == baseline.Text && !baseline.IsNew)
+        {
+            next = baseline;
+            draftKeys = null;
+        }
+        else draftKeys = draftKeys == null ? keys : draftKeys.ToDictionary(pair => pair.Key,
+            pair => pair.Value == null ? null : keys[pair.Value], StringComparer.Ordinal);
+        ShowDocument(next, index, tab, false, true);
+    }
+
+    bool CheckTriggers(MatchDocument next)
+    {
+        string warning = baseline.TriggerWarning(next);
+        return warning == null || allowDuplicates(warning);
     }
 
     bool SaveDraft()
     {
         if (document == null || !save.Enabled) return true;
+        bool saved = false;
         return Try(() =>
         {
-            var tab = tabs.SelectedTab;
-            int index = current;
-            MatchDocument next;
-            if (tab == source)
-            {
-                var active = current < 0 ? null : document.Phrases[current].ColorKey;
-                next = document.SaveYaml(RestoreLineEndings(document.Text, initialYaml, NormalizeLines(yaml.Text)), preferences);
-                int found = next.Phrases.FindIndex(match => match.ColorKey == active);
-                if (found >= 0) index = found;
-            }
-            else if (tab == variables) next = document.SaveYaml(variableEditor.DraftText, preferences);
-            else if (tab == forms) next = document.SaveFormEdit(index, formEditor.DraftText(), preferences);
-            else
-            {
-                string mode = TriggerModes[triggerMode.SelectedIndex];
-                string[] aliases = mode.Length == 0 ? new string[0] :
-                    triggers.Text == initialTriggers && mode == initialFields.TriggerMode ? initialFields.Triggers : ReadLines(triggers.Text);
-                var fields = new MatchFields(label.Text, mode, aliases,
-                    terms.Text == initialTerms ? initialFields.SearchTerms : ReadLines(terms.Text),
-                    body.Text == initialBody ? initialFields.Replacement : NormalizeLines(body.Text));
-                next = adding ? document.Add(fields, preferences) : document.Edit(current, fields, preferences);
-                if (adding) index = next.Phrases.Count - 1;
-            }
-            ShowDocument(next, index, tab, true);
+            if (tabDirty || adding || document.IsNew) StageCurrent();
+            if (!CheckTriggers(document)) return;
+            var next = baseline.SaveStaged(document, preferences, draftKeys);
+            ShowDocument(next, current, tabs.SelectedTab, true);
             Saved("Saved " + next.Relative + ".");
-        });
+            saved = true;
+        }) && saved;
     }
 
     static string[] ReadLines(string text)
@@ -560,7 +644,7 @@ internal sealed class MatchEditorForm : Form
         session.ScheduleReload();
     }
 
-    bool Try(Action action)
+    bool Try(Action action, bool showDialog = true)
     {
         try { action(); return true; }
         catch (Exception error)
@@ -568,7 +652,7 @@ internal sealed class MatchEditorForm : Form
             if (!(error is IOException || error is UnauthorizedAccessException || error is InvalidOperationException ||
                 error is ArgumentException || error is YamlDotNet.Core.YamlException || error is Win32Exception)) throw;
             status.Text = error.Message;
-            MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (showDialog) MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
     }

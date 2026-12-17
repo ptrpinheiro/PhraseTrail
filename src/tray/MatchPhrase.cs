@@ -34,28 +34,58 @@ internal sealed class MatchPhrase
     internal int SourceLine, SourceIndex;
     internal PhraseSource EditableSource, RenameSource;
     internal CatalogFolder Category;
-    internal string[] Keywords;
+    internal string LibraryKey, SearchText;
+    internal string[] Triggers, TypedTriggers, Keywords;
     internal bool Interpolate;
-    internal readonly List<PhraseField> Fields = new List<PhraseField>();
+    internal string TriggerSummary
+    {
+        get
+        {
+            if (Triggers == null || Triggers.Length == 0) return "Search only";
+            return (Triggers.Length == 1 ? "Trigger   " : "Triggers   ") + String.Join("   ·   ", Triggers);
+        }
+    }
+    internal List<PhraseField> Fields = new List<PhraseField>();
     readonly Dictionary<string, string> dates = new Dictionary<string, string>(StringComparer.Ordinal);
 
-    internal bool Matches(string[] words, string additionalKeyword = "")
+    // Lower ranks come first. Every word must match, even across different fields.
+    internal int SearchRank(string query, string[] words, string additionalKeyword)
     {
         var compare = CultureInfo.CurrentCulture.CompareInfo;
+        const CompareOptions options = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace;
+        if (Triggers.Any(t => compare.Compare(t, query, options) == 0)) return 0;
+        if (compare.Compare(Label, query, options) == 0) return 1;
+        if (compare.IsPrefix(Label, query, options)) return 2;
+        if (compare.IndexOf(Label, query, options) >= 0) return 3;
+        int rank = 4;
         foreach (string word in words)
         {
-            bool found = additionalKeyword.Length != 0 &&
-                compare.IndexOf(additionalKeyword, word, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace) >= 0;
-            if (found) continue;
-            foreach (string value in Keywords)
-            {
-                if (compare.IndexOf(value, word, CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace) < 0) continue;
-                found = true;
-                break;
-            }
-            if (!found) return false;
+            if (compare.IndexOf(Label, word, options) >= 0) continue;
+            if (Triggers.Any(t => compare.IndexOf(t, word, options) >= 0) ||
+                Keywords.Any(k => compare.IndexOf(k, word, options) >= 0)) rank = Math.Max(rank, 5);
+            else if (compare.IndexOf(Folder, word, options) >= 0 || compare.IndexOf(File, word, options) >= 0 ||
+                compare.IndexOf(additionalKeyword, word, options) >= 0) rank = Math.Max(rank, 6);
+            else if (compare.IndexOf(SearchText, word, options) >= 0) rank = 7;
+            else return -1;
         }
-        return true;
+        return rank;
+    }
+
+    internal MatchPhrase WorkingCopy(string text)
+    {
+        if (String.IsNullOrEmpty(text) || text.IndexOf('\0') >= 0)
+            throw new InvalidOperationException("Enter text without null characters before pasting.");
+        var copy = (MatchPhrase)MemberwiseClone();
+        copy.Template = text;
+        copy.Html = null;
+        if (Fields.Count != 0)
+        {
+            var referenced = new HashSet<string>(Variable.Matches(text).Cast<Match>().Select(m => m.Groups[1].Value));
+            copy.Fields = Fields.Where(field => referenced.Contains(field.Key)).ToList();
+        }
+        if (!copy.CanRender())
+            throw new InvalidOperationException("The working copy contains an unknown variable. Check the placeholders.");
+        return copy;
     }
 
     internal bool CanRender()

@@ -11,6 +11,7 @@ internal sealed class PhraseColors : IDisposable
     static readonly int[] Rgb = { 0x2769A8, 0x17828A, 0x8054A8, 0xBB6527, 0x45803E, 0xB74380, 0xBE493B, 0x747E8B };
     readonly Bitmap[] dots = new Bitmap[Names.Count];
     readonly TrayPreferences preferences;
+    readonly Bitmap[] folders = new Bitmap[Names.Count];
     internal readonly ImageList Images = new ImageList { ImageSize = new Size(16, 16), ColorDepth = ColorDepth.Depth32Bit };
 
     internal PhraseColors(TrayPreferences preferences)
@@ -27,6 +28,18 @@ internal sealed class PhraseColors : IDisposable
             }
             dots[i] = dot;
             Images.Images.Add(dot);
+        }
+        for (int i = 0; i < folders.Length; i++)
+        {
+            var folder = folders[i] = new Bitmap(16, 16);
+            using (var graphic = Graphics.FromImage(folder))
+            using (var brush = new SolidBrush(Color.FromArgb(255, Color.FromArgb(Rgb[i]))))
+            {
+                graphic.FillRectangle(brush, 1, 3, 6, 3);
+                graphic.FillRectangle(brush, 1, 5, 14, 9);
+                graphic.DrawLine(Pens.White, 2, 7, 13, 7);
+            }
+            Images.Images.Add(folder);
         }
     }
 
@@ -61,6 +74,8 @@ internal sealed class PhraseColors : IDisposable
     {
         return IndexForChoice(phrase, ChoiceFor(phrase));
     }
+
+    internal int FolderImage(CatalogFolder folder) { return dots.Length + IndexFor(folder); }
 
     internal int IndexFor(CatalogFolder folder)
     {
@@ -112,5 +127,6 @@ internal sealed class PhraseColors : IDisposable
     {
         Images.Dispose();
         foreach (var dot in dots) dot.Dispose();
+        foreach (var folder in folders) folder.Dispose();
     }
 }

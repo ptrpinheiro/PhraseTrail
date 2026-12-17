@@ -15,6 +15,7 @@ internal sealed class TraySettingsForm : Form
     readonly Label startupStatus = new Label { AutoSize = true, MaximumSize = new Size(424, 0), Visible = false };
     readonly Label shortcutStatus = new Label { AutoSize = true, MaximumSize = new Size(424, 0) };
     readonly Button apply = new Button { Text = "Apply shortcut", AutoSize = true };
+    readonly CheckBox enabled = new CheckBox { Text = "Enable global shortcut", AutoSize = true };
 
     internal TraySettingsForm(PickerStartup windowsStartup, PickerHotkey shortcut, Func<Keys, bool> changeShortcut,
         TrayPreferences preferences, Action trayButtonChanged)
@@ -39,6 +40,7 @@ internal sealed class TraySettingsForm : Form
         ReadStartup(windowsStartup);
 
         var shortcutLayout = AddSection(layout, "Keyboard shortcut");
+        shortcutLayout.Controls.Add(enabled);
         var combination = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
         combination.Controls.AddRange(new Control[] { ctrl, alt, shift, key });
         shortcutLayout.Controls.Add(combination);
@@ -51,6 +53,7 @@ internal sealed class TraySettingsForm : Form
         shortcutLayout.Controls.Add(buttons);
         shortcutLayout.Controls.Add(shortcutStatus);
         SetCombination(shortcut.Combination);
+        enabled.CheckedChanged += (sender, args) => UpdateShortcutStatus(shortcut);
         UpdateShortcutStatus(shortcut);
         foreach (var modifier in new[] { ctrl, alt, shift })
             modifier.CheckedChanged += (sender, args) => UpdateShortcutStatus(shortcut);
@@ -136,6 +139,7 @@ internal sealed class TraySettingsForm : Form
     {
         get
         {
+            if (!enabled.Checked) return Keys.None;
             var combination = key.SelectedItem is Keys ? (Keys)key.SelectedItem : Keys.None;
             if (ctrl.Checked) combination |= Keys.Control;
             if (alt.Checked) combination |= Keys.Alt;
@@ -146,6 +150,8 @@ internal sealed class TraySettingsForm : Form
 
     void SetCombination(Keys combination)
     {
+        enabled.Checked = combination != Keys.None;
+        if (!enabled.Checked) combination = PickerHotkey.Default;
         ctrl.Checked = (combination & Keys.Control) != 0;
         alt.Checked = (combination & Keys.Alt) != 0;
         shift.Checked = (combination & Keys.Shift) != 0;
@@ -154,13 +160,20 @@ internal sealed class TraySettingsForm : Form
 
     void UpdateShortcutStatus(PickerHotkey shortcut)
     {
-        apply.Enabled = PickerHotkey.IsValid(Combination);
+        ctrl.Enabled = alt.Enabled = shift.Enabled = key.Enabled = enabled.Checked;
+        string error = enabled.Checked ? PickerHotkey.ValidationError(Combination) : null;
+        apply.Enabled = error == null;
         if (apply.Enabled) ShowShortcutStatus(shortcut);
-        else shortcutStatus.Text = "Select at least one modifier and a key.";
+        else shortcutStatus.Text = error;
     }
 
     void ShowShortcutStatus(PickerHotkey shortcut)
     {
+        if (shortcut.Combination == Keys.None)
+        {
+            shortcutStatus.Text = "The global shortcut is disabled.";
+            return;
+        }
         string combination = PickerHotkey.Display(shortcut.Combination);
         shortcutStatus.Text = shortcut.Registered ? "Current shortcut: " + combination
             : combination + " is unavailable. Try another shortcut.";
@@ -169,6 +182,10 @@ internal sealed class TraySettingsForm : Form
     void ApplyShortcut(PickerHotkey shortcut, Func<Keys, bool> changeShortcut)
     {
         string requested = PickerHotkey.Display(Combination);
+        if (PickerHotkey.NeedsWarning(Combination) && (!shortcut.Registered || shortcut.Combination != Combination) &&
+            MessageBox.Show(this, "Using " + requested + " globally can prevent it from working in other apps. Continue?",
+                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
         try
         {
             if (changeShortcut(Combination)) ShowShortcutStatus(shortcut);

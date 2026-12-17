@@ -10,6 +10,8 @@ internal sealed class TrayPreferences
     internal const int MaxPreviewLines = 500;
     const string MinimumPreviewKey = "preview-minimum";
     internal const string PinnedScope = "pinned";
+    internal const int RecentLimit = 20;
+    const string RecentPrefix = "recent:";
     const string PreviewLinesKey = "preview-lines";
     const string ShortcutKey = "picker-shortcut";
     const string PhraseMenuButtonKey = "phrase-menu-button";
@@ -54,6 +56,8 @@ internal sealed class TrayPreferences
             updated[PreviewLinesKey] = limit.ToString(CultureInfo.InvariantCulture);
         });
     }
+
+    internal bool RejectedShortcut { get; private set; }
 
     internal Keys Shortcut
     {
@@ -143,6 +147,19 @@ internal sealed class TrayPreferences
         SetOrder(PinnedScope, pins);
     }
 
+    internal string[] Recent(string libraryKey) { return OrderFor(RecentPrefix + libraryKey); }
+
+    internal void Remember(MatchPhrase phrase)
+    {
+        if (phrase.LibraryKey == null || phrase.ColorKey == null) return;
+        var previous = Recent(phrase.LibraryKey);
+        if (previous.FirstOrDefault() == phrase.ColorKey) return;
+        SetOrder(RecentPrefix + phrase.LibraryKey, new[] { phrase.ColorKey }
+            .Concat(previous.Where(key => key != phrase.ColorKey)).Take(RecentLimit));
+    }
+
+    internal void ClearRecent(string libraryKey) { SetOrder(RecentPrefix + libraryKey, new string[0]); }
+
     internal void SetOrder(string scope, IEnumerable<string> items)
     {
         string value = String.Join(",", items);
@@ -191,7 +208,10 @@ internal sealed class TrayPreferences
             foreach (string line in File.ReadLines(path))
             {
                 string[] fields = line.Split('\t');
-                if (fields.Length == 2 && ValidSetting(fields[0], fields[1])) result[fields[0]] = fields[1];
+                if (fields.Length != 2) continue;
+                bool valid = ValidSetting(fields[0], fields[1]);
+                if (fields[0] == ShortcutKey) RejectedShortcut = !valid;
+                if (valid) result[fields[0]] = fields[1];
             }
         }
         catch (FileNotFoundException) { }
@@ -202,6 +222,8 @@ internal sealed class TrayPreferences
     static bool ValidSetting(string key, string value)
     {
         int count;
+        int[] layout;
+        if (key == PickerForm.LayoutKey) return PickerForm.TryReadLayout(value, out layout);
         if (key == PreviewLinesKey || key == MinimumPreviewKey) return TryPreviewLines(value, out count);
         if (key == ShortcutKey)
             return Int32.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out count) && PickerHotkey.IsValid((Keys)count);
@@ -211,6 +233,9 @@ internal sealed class TrayPreferences
         if (key.StartsWith(OrderPrefix, StringComparison.Ordinal))
         {
             string scope = key.Substring(OrderPrefix.Length);
+            if (scope.StartsWith(RecentPrefix, StringComparison.Ordinal))
+                return scope.Length == RecentPrefix.Length + 52 && scope.StartsWith(RecentPrefix + "library:", StringComparison.Ordinal) &&
+                    value.Split(',').All(item => item.Length == 44);
             return (scope == PinnedScope || IsFolderKey(scope) ||
                 (scope.Length == 52 && scope.StartsWith("library:", StringComparison.Ordinal))) &&
                 value.Split(',').All(item => item.Length == 44 || IsFolderKey(item) || PickerRow.IsSeparatorKey(item));

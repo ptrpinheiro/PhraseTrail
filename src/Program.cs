@@ -49,7 +49,7 @@ internal static class Program
             new DataContractJsonSerializerSettings { MaxItemsInObjectGraph = int.MaxValue });
     }
 
-    static void WriteLibrary(string directory, Library library, string filename)
+    internal static void WriteLibrary(string directory, Library library, string filename)
     {
         using (var stream = File.Create(Path.Combine(directory, filename)))
         using (var writer = JsonReaderWriterFactory.CreateJsonWriter(stream, Utf8, false, true, "  "))
@@ -71,6 +71,65 @@ internal static class Program
             else if (library.Complete == false) throw new InvalidDataException("This archive records an interrupted capture.");
             return library;
         }
+    }
+
+    // The JSON and assets are complete at this point. Only generated output is disposable.
+    internal static Counts FinishCapture(string archive, string dest, Library library, bool autotext,
+        bool byFolder, bool skipDuplicates, Func<string, bool> retry)
+    {
+        try
+        {
+            while (true)
+            {
+                string output = Path.Combine(Path.GetDirectoryName(archive), ".phraseexpress-convert-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(output);
+                try
+                {
+                    Counts result;
+                    try
+                    {
+                        result = Conversion.Write(output, library, autotext, archive, byFolder, skipDuplicates);
+                    }
+                    catch (Exception error)
+                    {
+                        if (Cancelled || error is OperationCanceledException || retry == null || !retry(error.Message)) throw;
+                        continue;
+                    }
+                    if (Cancelled) throw new OperationCanceledException();
+                    foreach (string folder in Directory.GetDirectories(output))
+                        Directory.Move(folder, Path.Combine(archive, Path.GetFileName(folder)));
+                    foreach (string file in Directory.GetFiles(output))
+                        File.Move(file, Path.Combine(archive, Path.GetFileName(file)));
+                    Directory.Move(archive, dest);
+                    return result;
+                }
+                finally
+                {
+                    try { Directory.Delete(output, true); }
+                    catch (IOException) { Console.Error.WriteLine("Temporary conversion files: " + output); }
+                    catch (UnauthorizedAccessException) { Console.Error.WriteLine("Temporary conversion files: " + output); }
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            string recovery = dest + ".recovered-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try { Directory.Move(archive, recovery); }
+            catch (IOException) { recovery = archive; }
+            catch (UnauthorizedAccessException) { recovery = archive; }
+            throw new IOException(error.Message + Environment.NewLine + "Completed capture saved in " + recovery +
+                Environment.NewLine + "Retry with Export.cmd convert \"" + Path.Combine(recovery, "library.json") + "\"" +
+                (autotext ? " --autotext" : "") + (byFolder ? " --folders" : "") +
+                (skipDuplicates ? " --skip-duplicates" : ""), error);
+        }
+    }
+
+    static bool RetryConversion(string error)
+    {
+        return System.Windows.Forms.MessageBox.Show(error + Environment.NewLine + Environment.NewLine +
+            "Retry conversion without reading PhraseExpress again? Cancel keeps the completed archive.",
+            "Conversion failed", System.Windows.Forms.MessageBoxButtons.RetryCancel,
+            System.Windows.Forms.MessageBoxIcon.Warning) == System.Windows.Forms.DialogResult.Retry;
     }
 
     static void Usage()
@@ -170,6 +229,7 @@ internal static class Program
             Directory.CreateDirectory(staging);
             Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) { e.Cancel = true; Cancelled = true; };
             Library library;
+            Counts result;
             if (command != "convert")
             {
                 var checkpoint = resuming ? ReadLibrary(source, true) : null;
@@ -191,13 +251,19 @@ internal static class Program
                 }
                 finally { if (previousState != 0) Native.SetThreadExecutionState(previousState | 0x80000000); }
                 WriteLibrary(staging, library, "library.json");
+                string archive = staging;
+                staging = null;
+                result = FinishCapture(archive, dest, library, autotext, byFolder, skipDuplicates,
+                    args.Length == 0 ? (Func<string, bool>)RetryConversion : null);
             }
-            else library = ReadLibrary(source, false);
-            var result = Conversion.Write(staging, library, autotext,
-                command == "convert" ? Path.GetDirectoryName(source) : staging, byFolder, skipDuplicates);
-            if (Cancelled) throw new OperationCanceledException();
-            Directory.Move(staging, dest);
-            staging = null;
+            else
+            {
+                library = ReadLibrary(source, false);
+                result = Conversion.Write(staging, library, autotext, Path.GetDirectoryName(source), byFolder, skipDuplicates);
+                if (Cancelled) throw new OperationCanceledException();
+                Directory.Move(staging, dest);
+                staging = null;
+            }
             Console.WriteLine("Captured {0}; Espanso matches {1}; for review {2}; typed abbreviations {3}.",
                 library.Phrases.Count, result.Ready, result.Review, result.Triggers);
             Console.WriteLine("Duplicate check: {0} repeated body text group(s), {1} shared abbreviation(s). See review.txt.",

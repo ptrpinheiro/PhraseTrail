@@ -13,21 +13,23 @@ internal sealed class MatchFields
 {
     internal readonly string Label, TriggerMode, Replacement;
     internal readonly string[] Triggers, SearchTerms;
+    internal readonly bool Literal;
 
-    internal MatchFields(string label, string mode, string[] triggers, string[] searchTerms, string replacement)
+    internal MatchFields(string label, string mode, string[] triggers, string[] searchTerms, string replacement, bool literal = false)
     {
         Label = label;
         TriggerMode = mode;
         Triggers = triggers;
         SearchTerms = searchTerms;
         Replacement = replacement;
+        Literal = literal;
     }
 
     internal void Validate()
     {
         if (TriggerMode.Length == 0 && String.IsNullOrWhiteSpace(Label))
             throw new InvalidOperationException("Enter a label for a search-only match.");
-        if (TriggerMode.Length != 0 && Triggers.Length == 0)
+        if (TriggerMode.Length != 0 && (Triggers.Length == 0 || Triggers.Any(String.IsNullOrWhiteSpace)))
             throw new InvalidOperationException("Enter a trigger.");
         if (TriggerMode != "triggers" && Triggers.Length > 1)
             throw new InvalidOperationException("Enter one trigger on a single line.");
@@ -198,6 +200,7 @@ internal sealed partial class MatchYaml
         if (fields.Label.Length != 0) parts.Add("label: " + Quote(fields.Label));
         if (fields.TriggerMode.Length != 0) parts.Add(fields.TriggerMode + ": " + TriggerValue(fields));
         if (fields.SearchTerms.Length != 0) parts.Add("search_terms: " + ListValue(fields.SearchTerms));
+        if (fields.Literal) parts.Add("interpolate: false");
         parts.Add("replace: " + Quote(fields.Replacement));
         return Append(new Entry { Source = "{" + String.Join(", ", parts) + "}", Flow = true });
     }

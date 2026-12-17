@@ -28,14 +28,21 @@ internal sealed class PickerRow
     internal string Key { get { return separatorKey ?? (Folder == null ? Phrase.ColorKey : Folder.ColorKey); } }
     internal string Name { get { return IsSeparator ? "" : Folder == null ? Phrase.Label : Folder.Name; } }
 
-    internal static List<PickerRow> PinnedRows(Catalog snapshot, string[] keys, string query, Func<CatalogFolder, string> renamedPath = null)
+    internal static List<PickerRow> SavedRows(Catalog snapshot, string[] keys, string query, Func<CatalogFolder, string> renamedPath = null)
     {
-        var pinnedKeys = new HashSet<string>(keys, StringComparer.Ordinal);
+        var savedKeys = new HashSet<string>(keys, StringComparer.Ordinal);
         var entries = new Dictionary<string, PickerRow>(StringComparer.Ordinal);
         var words = query.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+        var ranks = new Dictionary<string, int>(StringComparer.Ordinal);
+        query = query.Trim();
         foreach (var phrase in snapshot.Phrases)
-            if (pinnedKeys.Contains(phrase.ColorKey) && phrase.Matches(words, renamedPath == null ? "" : renamedPath(phrase.Category)))
-                entries[phrase.ColorKey] = new PickerRow(phrase);
+        {
+            if (!savedKeys.Contains(phrase.ColorKey)) continue;
+            int rank = words.Length == 0 ? 0 : phrase.SearchRank(query, words, renamedPath == null ? "" : renamedPath(phrase.Category));
+            if (rank < 0) continue;
+            entries[phrase.ColorKey] = new PickerRow(phrase);
+            ranks[phrase.ColorKey] = rank;
+        }
         foreach (string key in keys)
         {
             if (words.Length == 0 && IsSeparatorKey(key) && key.StartsWith("separator:" + snapshot.LibraryKey + ":", StringComparison.Ordinal))
@@ -49,7 +56,9 @@ internal sealed class PickerRow
             if (words.All(word => folder.Path.IndexOf(word, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
                 name.IndexOf(word, StringComparison.CurrentCultureIgnoreCase) >= 0)) entries[key] = new PickerRow(folder);
         }
-        return keys.Where(entries.ContainsKey).Select(key => entries[key]).ToList();
+        var visible = keys.Where(entries.ContainsKey);
+        if (words.Length > 0) visible = visible.OrderBy(key => ranks.ContainsKey(key) ? ranks[key] : 6);
+        return visible.Select(key => entries[key]).ToList();
     }
 
     internal static void SaveOrder(TrayPreferences preferences, string scope, List<PickerRow> rows, string removedKey = null)

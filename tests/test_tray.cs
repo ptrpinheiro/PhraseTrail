@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -33,6 +34,7 @@ internal static class TrayTests
     static void Run(string[] args)
     {
         string root = Path.Combine(Path.GetTempPath(), "phrase-picker-test-" + Guid.NewGuid().ToString("N"));
+        MatchBackups.Root = root + "-backups";
         try
         {
             var child = Directory.CreateDirectory(Path.Combine(root, "Topic", "Items"));
@@ -98,7 +100,7 @@ matches:
             var catalog = Catalog.Load(root);
             Require(catalog.Phrases.Count == 15 && catalog.Issues.Count == 1, "Catalog size and YAML error isolation");
             var plain = Find(catalog, "Café");
-            Require(plain.Matches(new[] {"cafe", "topico", ":b", "Items"}), "Accent-insensitive search across match fields");
+            Require(catalog.Search("", "cafe topico :b Items").Contains(plain), "Accent-insensitive search across match fields");
             Require(plain.Folder == Path.Combine("Topic", "Items"), "Nested folder");
             var database = catalog.Root.Children["Support"].Children["Database"];
             var first = Find(catalog, "Flat first");
@@ -111,6 +113,7 @@ matches:
                 "Same-label phrases have distinct color keys");
             CheckMenu(catalog, first, second, root);
             CheckSettings(root);
+            CheckProductivity(root);
             CheckPreview();
             CheckSave(root);
             CheckRename(root);
@@ -126,6 +129,10 @@ matches:
             var template = Find(catalog, "Date and form");
             Require(template.Fields.Single().Default == "Guest", "Form default");
             var values = new Dictionary<string, string> { {"details.person", "Ana {{literal}}"} };
+            var custom = template.WorkingCopy("Updated {{stamp}}");
+            Require(custom.Fields.Count == 0 && template.Fields.Count == 1 && custom.Render(empty, now).Text == "Updated 2026-01-02 21:34",
+                "Customized text renders dates without prompting for removed fields or changing the original");
+            ExpectInvalid(() => template.WorkingCopy("{{unknown}}"));
             var filled = template.Render(values, now);
             Require(filled.Text == "2026-01-02 21:34 Ana {{literal}} fim 👋" && filled.CursorSteps == 5,
                 "Form and date rendering, grapheme count and literal user input");
@@ -137,6 +144,8 @@ matches:
             foreach (string label in new[] {"Unresolved", "Script", "Picture"})
                 Require(Find(catalog, label).Unavailable != null, label + " must be unavailable");
 
+            var customized = Find(catalog, "HTML link").WorkingCopy("Edited link").Render(empty, now);
+            Require(customized.Text == "Edited link" && customized.Html == null, "Working copy cannot paste outdated HTML");
             var rich = Find(catalog, "HTML link").Render(empty, now);
             Require(rich.Text == "Olá ação\ntext\n", "Plain clipboard fallback for HTML");
             string formatted = WindowsPaste.ClipboardHtml(rich.Html);
@@ -144,7 +153,7 @@ matches:
             int start = Int32.Parse(format.Groups[1].Value), end = Int32.Parse(format.Groups[2].Value);
             Require(Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(formatted), start, end - start) == rich.Html,
                 "HTML clipboard offsets must count UTF-8 bytes");
-            Console.WriteLine("Passed PhraseTrail regression tests, including form creation, interactive preview, YAML editing, tray actions, shortcuts, and navigation.");
+            Console.WriteLine("Passed PhraseTrail regression tests, including folder navigation, picker layout, previews, ranked search, recent phrases, clipboard drafts, customized paste, tray clicks and editor checks.");
             foreach (string directory in args)
             {
                 var real = Catalog.Load(directory);
@@ -158,6 +167,7 @@ matches:
         finally
         {
             string topic = Path.Combine(root, "Topic"), items = Path.Combine(topic, "Items");
+            if (Directory.Exists(MatchBackups.Root)) Directory.Delete(MatchBackups.Root, true);
             if (Directory.Exists(items)) { File.Delete(Path.Combine(items, "test.yaml")); Directory.Delete(items); }
             if (Directory.Exists(topic)) Directory.Delete(topic);
             if (Directory.Exists(root))
@@ -307,6 +317,142 @@ matches:
         Require(File.ReadAllBytes(yaml).SequenceEqual(yamlBefore), "Color changes do not write to Espanso YAML");
     }
 
+    static void CheckProductivity(string root)
+    {
+        string library = Directory.CreateDirectory(Path.Combine(root, "productivity")).FullName;
+        try
+        {
+            string file = Path.Combine(library, "base.yml"), settings = Path.Combine(library, "preferences.txt");
+            File.WriteAllText(file, @"matches:
+  - {label: A body, replace: 'cluster status'}
+  - {label: B keyword, search_terms: [cluster], replace: 'keyword'}
+  - {label: Check cluster, replace: 'partial'}
+  - {label: Cluster report, replace: 'prefix'}
+  - {label: Clúster, replace: 'exact'}
+  - {label: Z trigger, triggers: [run, cluster], replace: 'trigger'}
+");
+            var child = Directory.CreateDirectory(Path.Combine(library, "Cluster"));
+            File.WriteAllText(Path.Combine(child.FullName, "folder.yml"), "matches: [{label: C folder, replace: folder}]\n");
+            var catalog = Catalog.Load(library);
+            var results = catalog.Search("", " CLUSTER ");
+            Require(results.Select(p => p.Label).SequenceEqual(new[] { "Z trigger", "Clúster", "Cluster report",
+                "Check cluster", "B keyword", "C folder", "A body" }), "Trigger, title, keyword, folder and body priority");
+            Require(catalog.Search("Cluster", "cluster").Single().Label == "C folder" &&
+                catalog.Search("", "keyword cluster").Single().Label == "B keyword", "Ranking respects scope and cross-field matching");
+
+            var prefs = new TrayPreferences(settings);
+            var first = results.First();
+            var last = results.Last();
+            foreach (var phrase in results) prefs.Remember(phrase);
+            prefs.Remember(first);
+            prefs.Remember(last);
+            var saved = new TrayPreferences(settings).Recent(catalog.LibraryKey);
+            Require(saved.Length == results.Count && saved[0] == last.ColorKey && saved[1] == first.ColorKey &&
+                prefs.Recent("another").Length == 0 && !File.ReadAllText(settings).Contains("cluster status"),
+                "Recents are unique, persistent, library-specific and contain identifiers only");
+            Require(PickerRow.SavedRows(catalog, saved, "cluster").First().Phrase == first, "Search ranks recent results");
+            var used = new PhraseActions(prefs.Remember);
+            Require(used.Use(new MatchPhrase { Unavailable = "Unavailable", LibraryKey = first.LibraryKey,
+                ColorKey = first.ColorKey }, null, true, null).Result == PhraseActionResult.Cancelled &&
+                prefs.Recent(catalog.LibraryKey)[0] == last.ColorKey, "Cancelled actions do not enter history");
+
+            using (var session = new CatalogSession(library))
+            using (var colors = new PhraseColors(prefs))
+            {
+                Action noop = () => { };
+                bool create = false;
+                MatchPhrase chosen = null;
+                using (var menu = new TrayBrowseMenu(colors, prefs, save => save(), noop, noop, noop, noop,
+                    (phrase, paste) => chosen = phrase, colors.Set, colors.Set, phrase => { }, (phrase, caret) => { },
+                    noop, phrase => { }, folder => { }, noop, noop, null, () => create = true))
+                {
+                    menu.Prepare(catalog, "");
+                    MenuItem(menu.Items, "New from clipboard…").PerformClick();
+                    Require(create, "Tray exposes clipboard creation");
+                    var recent = MenuItem(menu.Items, "Recently used");
+                    recent.ShowDropDown();
+                    Require(recent.DropDownItems[0].Tag == last, "Tray lists latest phrase first");
+                    recent.DropDownItems[0].PerformClick();
+                    Require(chosen == last, "Recent tray entries dispatch the original phrase");
+                }
+                using (var picker = new PickerForm(session, colors, prefs, used, noop, (p, caret) => { }, null, () => create = true))
+                {
+                    session.Start();
+                    WaitForPicker(() => !session.Loading);
+                    picker.OpenFor(null);
+                    var controls = NestedControls(picker).ToArray();
+                    var list = controls.OfType<ListView>().Single();
+                    var search = controls.OfType<TextBox>().Single(c => c.AccessibleName == "Search phrases");
+                    controls.OfType<Button>().Single(b => b.Text == "Recent").PerformClick();
+                    Require(list.VirtualListSize == saved.Length && list.Items[0].Text == last.Label &&
+                        !controls.OfType<Button>().Single(b => b.Text == "Move down").Enabled, "Recent view is chronological");
+                    search.Text = "cluster";
+                    WaitForPicker(() => list.Items[0].Text == first.Label && list.SelectedIndices.Contains(0));
+                    create = false;
+                    controls.OfType<Button>().Single(b => b.Text == "New from clipboard…").PerformClick();
+                    Require(create, "Picker exposes clipboard creation");
+                }
+
+                string original = File.ReadAllText(file);
+                using (var editor = new MatchEditorForm(session, prefs, path => DialogResult.Cancel))
+                {
+                    const string text = "Olá 👋\r\n{{literal}}";
+                    Require(editor.OpenClipboardDraft(file, text), "Clipboard draft opens");
+                    editor.Show();
+                    var controls = NestedControls(editor).ToArray();
+                    var label = controls.OfType<TextBox>().Single(c => c.AccessibleName == "Match label");
+                    var save = controls.OfType<Button>().Single(b => b.Text == "Save");
+                    label.Text = "Clipboard test";
+                    Require(!editor.OpenClipboardDraft(file, "second") && File.ReadAllText(file) == original,
+                        "An unsaved draft can veto another clipboard request");
+                    save.PerformClick();
+                    var stored = Find(Catalog.Load(library), "Clipboard test");
+                    Require(stored.Template == text.Replace("\r\n", "\n") && stored.Unavailable == null && !stored.Interpolate &&
+                        stored.Triggers.Length == 0, "Clipboard text saves as a literal, search-only phrase");
+                    string newFile = Path.Combine(library, "new.yml");
+                    Require(editor.OpenClipboardDraft(newFile, "new text") && !File.Exists(newFile), "New file waits for Save");
+                    label.Text = "New clipboard phrase";
+                    var tabs = controls.OfType<TabControl>().Single();
+                    tabs.SelectedIndex = 3;
+                    tabs.SelectedIndex = 1;
+                    tabs.SelectedIndex = 0;
+                    Require(!File.Exists(newFile) && label.Text == "New clipboard phrase" && save.Enabled,
+                        "A new clipboard draft can visit multiple tabs before its first save");
+                    save.PerformClick();
+                    Require(Find(Catalog.Load(library), "New clipboard phrase").Template == "new text", "Save creates the selected YAML file");
+                }
+                string before = File.ReadAllText(file);
+                MatchPhrase pasted = null;
+                using (var editor = new PhraseTextForm(last, 0, p => { }, noop, prefs, (copy, owner) =>
+                {
+                    pasted = copy;
+                    return System.Threading.Tasks.Task.FromResult(PhraseActionResult.CopiedInstead);
+                }))
+                {
+                    editor.Show();
+                    var controls = NestedControls(editor).ToArray();
+                    var body = controls.OfType<RichTextBox>().Single();
+                    body.Text = "Private one-off message";
+                    controls.OfType<Button>().Single(b => b.Text == "&Paste working copy").PerformClick();
+                    Require(pasted != null && pasted.Template == body.Text && pasted.ColorKey == last.ColorKey &&
+                        last.Template == "cluster status" && File.ReadAllText(file) == before &&
+                        controls.OfType<Label>().Any(l => l.Text == PhraseActions.CopyFallback) &&
+                        controls.OfType<Button>().Single(b => b.Text == "&Save").Enabled,
+                        "Working copy sends edited text, retains the draft and reports copy fallback without saving");
+                }
+                var refreshed = Find(Catalog.Load(library), last.Label);
+                string renamed = refreshed.RenameSource.Rename("Renamed recent", prefs);
+                Require(prefs.Recent(catalog.LibraryKey)[0] == renamed, "Recent entries follow renames");
+                for (int i = 0; i < 25; i++)
+                    prefs.Remember(new MatchPhrase { LibraryKey = catalog.LibraryKey, ColorKey = PhraseSource.Revision(i.ToString()) });
+                Require(new TrayPreferences(settings).Recent(catalog.LibraryKey).Length == 20, "Bound history to 20 phrases");
+                prefs.ClearRecent(catalog.LibraryKey);
+                Require(new TrayPreferences(settings).Recent(catalog.LibraryKey).Length == 0, "History can be cleared");
+            }
+        }
+        finally { Directory.Delete(library, true); }
+    }
+
     static void CheckSettings(string root)
     {
         string path = Path.Combine(root, "shortcut-settings.txt");
@@ -329,6 +475,16 @@ matches:
 
             var preferences = new TrayPreferences(path);
             Require(preferences.Shortcut == PickerHotkey.Default, "New profiles use the default shortcut");
+            foreach (var combination in new[] { Keys.Control | Keys.V, Keys.Shift | Keys.A, Keys.Shift | Keys.D9, Keys.Shift | Keys.Space })
+            {
+                Require(!PickerHotkey.IsValid(combination), "Typing and paste shortcuts must be rejected");
+                File.WriteAllText(path, "picker-shortcut\t" + (int)combination + Environment.NewLine);
+                var rejected = new TrayPreferences(path);
+                Require(rejected.Shortcut == PickerHotkey.Default && rejected.RejectedShortcut,
+                    "Unsafe saved shortcuts fall back to the default and trigger a warning");
+            }
+            Require(PickerHotkey.NeedsWarning(Keys.Control | Keys.C) && !PickerHotkey.NeedsWarning(PickerHotkey.Default) &&
+                PickerHotkey.IsValid(Keys.Shift | Keys.F3), "Warn on common shortcuts and allow Shift with function keys");
             Require(preferences.PhraseMenuButton == MouseButtons.Left, "Left-click opens the phrases menu by default");
             preferences.SetPreviewSize(12, 72);
             const Keys first = Keys.Control | Keys.Alt | Keys.F21;
@@ -364,11 +520,22 @@ matches:
                     launch.AccessibilityObject.DoDefaultAction();
                     Require(!launch.Checked && !startup.IsRegistered(), "Toggling startup off removes the setting immediately");
                     var keys = sections[1].Controls.OfType<FlowLayoutPanel>().First();
+                    var apply = sections[1].Controls.OfType<FlowLayoutPanel>().Last().Controls.OfType<Button>()
+                        .Single(button => button.Text == "Apply shortcut");
+                    var enabled = sections[1].Controls.OfType<CheckBox>().Single();
+                    enabled.Checked = false;
+                    apply.PerformClick();
+                    Require(!shortcut.Registered && new TrayPreferences(path).Shortcut == Keys.None, "Disabling releases and saves the shortcut");
+                    using (var disabled = new PickerHotkey(() => { }, new TrayPreferences(path).Shortcut))
+                    using (var available = new PickerHotkey(() => { }, first))
+                        Require(!disabled.Registered && available.Registered, "A disabled shortcut stays off after restart");
+                    enabled.Checked = true;
                     keys.Controls.OfType<CheckBox>().Single(check => check.Text == "Alt").Checked = false;
+                    keys.Controls.OfType<ComboBox>().Single().SelectedItem = Keys.V;
+                    Require(!apply.Enabled, "Settings cannot apply Ctrl+V");
                     keys.Controls.OfType<CheckBox>().Single(check => check.Text == "Shift").Checked = true;
                     keys.Controls.OfType<ComboBox>().Single().SelectedItem = Keys.F22;
-                    sections[1].Controls.OfType<FlowLayoutPanel>().Last().Controls.OfType<Button>()
-                        .Single(button => button.Text == "Apply shortcut").PerformClick();
+                    apply.PerformClick();
                     var restored = new TrayPreferences(path);
                     Require(shortcut.Combination == next && restored.Shortcut == next && restored.PreviewLines == 72,
                         "Applying the shortcut replaces it immediately and preserves other preferences on reload");
@@ -437,7 +604,13 @@ matches:
             preferences.SetOrder(sourceScope, file.Phrases.Reverse<MatchPhrase>().Select(phrase => phrase.ColorKey));
 
             var fields = new MatchFields("Edited", "regex", new[] { @":find\d+" }, new[] { "help desk", "é" }, "First\n  👋 # literal");
+            byte[] originalBytes = File.ReadAllBytes(path);
             file = file.Edit(0, fields, preferences);
+            string backups = MatchBackups.Folder(path);
+            Require(File.ReadAllBytes(Directory.GetFiles(backups, "*.bak").Single()).SequenceEqual(originalBytes),
+                "The first backup preserves all original bytes including the BOM");
+            file.SaveYaml(file.Text, preferences);
+            Require(Directory.GetFiles(backups, "*.bak").Length == 1, "An unchanged save creates no backup");
             string currentKey = file.Phrases[0].ColorKey;
             Require(currentKey != oldKey && preferences.OrderFor(TrayPreferences.PinnedScope).Single() == currentKey &&
                 preferences.Get(currentKey) == "red" && preferences.OrderFor(sourceScope).Last() == currentKey,
@@ -481,6 +654,7 @@ matches:
             Require(!File.Exists(draft.Path), "A new file is only written on save");
             var searchOnly = new MatchFields("Find this", "", new string[0], new[] { "search" }, "search only");
             draft = draft.Add(searchOnly, preferences);
+            Require(!Directory.Exists(MatchBackups.Folder(draft.Path)), "Creating a new file needs no backup");
             draft = draft.Add(new MatchFields("", "triggers", new[] { ":x", ":y" }, new string[0], "👋"), preferences);
             draft = draft.Edit(1, new MatchFields("Choice", "trigger", new[] { ":z" }, new[] { "topic" }, "updated"), preferences);
             draft = draft.Edit(1, new MatchFields("Choice", "", new string[0], new string[0], "updated"), preferences);
@@ -500,14 +674,43 @@ matches:
             Require(MatchEditorForm.RestoreLineEndings("a\r\nb\nc\r\n", "a\nb\nc\n", "a\nb\nchanged\n") ==
                 "a\r\nb\nchanged\r\n", "Source editing preserves line endings outside the edited region");
             CheckMatchEditorWindow(library, file.Phrases.First(), preferences);
+            CheckTriggerConflicts(library, path);
         }
         finally { Directory.Delete(library, true); }
     }
 
+    static void CheckTriggerConflicts(string library, string path)
+    {
+        var file = MatchDocument.Open(library, path);
+        var duplicate = file.StageDuplicate(0);
+        Require(file.TriggerWarning(duplicate).Contains(":neighbor"), "Duplicate checks triggers in the same file");
+        Require(duplicate.TriggerWarning(duplicate.Updated("# note\n" + duplicate.Text)) == null,
+            "Existing duplicates do not warn on unrelated saves");
+        var regex = new MatchFields("Pattern", "regex", new[] { ":neighbor" }, new string[0], "abc");
+        Require(file.TriggerWarning(file.StageAdd(regex)) == null, "Regex patterns are not typed trigger collisions");
+        ExpectInvalid(() => file.StageAdd(new MatchFields("Empty", "trigger", new[] { "  " }, new string[0], "abc")));
+        var backupFolder = MatchBackups.Folder(file.Path);
+        for (int i = 0; i < 12; i++)
+            file = file.SaveYaml(file.Text + "# revision " + i + "\n", null);
+        Require(Directory.GetFiles(backupFolder, "*.bak").Length == 10, "Retain only the last ten backups for this path");
+        string blocked = Path.Combine(library, "blocked.yml");
+        File.WriteAllText(blocked, "matches: []\n");
+        File.WriteAllText(MatchBackups.Folder(blocked), "not a directory");
+        bool failed = false;
+        try { MatchDocument.Open(library, blocked).SaveYaml("# changed\nmatches: []\n", null); }
+        catch (IOException) { failed = true; }
+        Require(failed && File.ReadAllText(blocked) == "matches: []\n", "A backup failure leaves the original intact");
+    }
+
     static void CheckMatchEditorWindow(string root, MatchPhrase phrase, TrayPreferences preferences)
     {
+        var decisions = new Queue<DialogResult>(new[] { DialogResult.Cancel, DialogResult.No, DialogResult.Yes });
+        int warnings = 0;
+        File.WriteAllText(Path.Combine(root, "conflict.yaml"), "matches: [{trigger: ':x', label: Existing, replace: ok}]\n");
         using (var session = new CatalogSession(root))
-        using (var editor = new MatchEditorForm(session, preferences))
+        using (var editor = new MatchEditorForm(session, preferences, file => decisions.Dequeue(),
+            warning => { Require(warning.Contains(":x") && warning.Contains("conflict.yaml") && warning.Contains("Existing"),
+                "Trigger warning identifies conflict"); return ++warnings > 1; }))
         {
             Require(editor.OpenTarget(phrase), "The editor can open a picker selection");
             editor.Show();
@@ -517,6 +720,40 @@ matches:
             var source = controls.OfType<RichTextBox>().Single(control => control.AccessibleName == "Source YAML");
             var save = controls.OfType<Button>().Single(control => control.Text == "Save");
             Require(label.Text == phrase.Label && tabs.SelectedTab.Text == "Match", "The guided editor opens on the selected match");
+            string original = File.ReadAllText(phrase.SourcePath);
+            label.Text = "Unsaved draft";
+            tabs.SelectedIndex = 3;
+            Require(tabs.SelectedIndex == 3 && source.Text.Contains("Unsaved draft") && save.Enabled &&
+                decisions.Count == 3 && File.ReadAllText(phrase.SourcePath) == original, "Tabs share a draft without prompting or writing");
+            string valid = source.Text;
+            source.Text = "matches: [";
+            tabs.SelectedIndex = 0;
+            Require(tabs.SelectedIndex == 3 && source.Text == "matches: [" && save.Enabled, "Invalid YAML stays editable on its tab");
+            source.Text = valid.Replace("Unsaved draft", "Edited from YAML");
+            tabs.SelectedIndex = 0;
+            Require(label.Text == "Edited from YAML" && !editor.ConfirmDraft() && save.Enabled,
+                "Cancel keeps edits made across tabs");
+            Require(editor.ConfirmDraft() && !save.Enabled && File.ReadAllText(phrase.SourcePath) == original,
+                "Discard restores all pages without writing");
+            tabs.SelectedIndex = 0;
+            Require(label.Text == phrase.Label, "Discard restores the original label");
+            label.Text = "Shared draft";
+            tabs.SelectedIndex = 3;
+            source.Select(source.Text.IndexOf("matches:", StringComparison.Ordinal), 1);
+            Require(source.SelectionColor.ToArgb() != source.ForeColor.ToArgb(), "YAML keys are highlighted");
+            source.Select(source.TextLength, 0);
+            string beforeTyping = source.Text;
+            source.SelectedText = "# comment";
+            Application.DoEvents();
+            Thread.Sleep(300);
+            Application.DoEvents();
+            Require(source.SelectionStart == source.TextLength && source.SelectionLength == 0, "Highlighting preserves caret");
+            source.Undo();
+            Require(source.Text == beforeTyping, "Undo removes the edit, not syntax highlighting");
+            source.Text = source.Text.Replace("Shared draft", "Saved from YAML");
+            tabs.SelectedIndex = 0;
+            Require(tabs.SelectedIndex == 0 && label.Text == "Saved from YAML" && editor.ConfirmDraft() && decisions.Count == 0 &&
+                File.ReadAllText(phrase.SourcePath).Contains("Saved from YAML"), "Save applies the shared draft when leaving the editor");
             label.Text = "Renamed from editor";
             save.PerformClick();
             Require(MatchDocument.Open(root, phrase.SourcePath).Phrases.Any(item => item.Label == "Renamed from editor"),
@@ -527,6 +764,10 @@ matches:
             AddFixtureVariable(editor);
             Require(save.Enabled && MatchDocument.Open(root, phrase.SourcePath).Yaml.VariablesAt(phrase.SourceIndex).Length == 0,
                 "Applying a variable creates a draft without writing the file");
+            tabs.SelectedIndex = 2;
+            tabs.SelectedIndex = 3;
+            Require(source.Text.Contains("stamp") && save.Enabled, "The variable is shared with the YAML view");
+            tabs.SelectedIndex = 1;
             save.PerformClick();
             Require(tabs.SelectedTab.Text == "Variables" &&
                 MatchDocument.Open(root, phrase.SourcePath).Yaml.VariablesAt(phrase.SourceIndex).Single().Name == "stamp",
@@ -550,6 +791,10 @@ matches:
             });
             Require(save.Enabled && MatchDocument.Open(root, phrase.SourcePath).Yaml.FormsAt(phrase.SourceIndex).Length == 0,
                 "Creating a form and adding a prompt stage a draft");
+            tabs.SelectedIndex = 0;
+            tabs.SelectedIndex = 3;
+            Require(source.Text.Contains("form_fields:") && save.Enabled && decisions.Count == 0, "The staged form survives tab changes");
+            tabs.SelectedIndex = 2;
             WithEditorDialog(editor, "Preview…", "Form preview", dialog =>
             {
                 var inputs = NestedControls(dialog).ToArray();
@@ -572,6 +817,17 @@ matches:
             save.PerformClick();
             Require(MatchDocument.Open(root, phrase.SourcePath).Phrases.Any(item => item.Label == "Renamed in YAML"),
                 "Using Save in the built-in YAML tab writes the source file");
+            string saved = File.ReadAllText(phrase.SourcePath);
+            source.Text = source.Text.Replace(":neighbor", ":x");
+            tabs.SelectedIndex = 0;
+            save.PerformClick();
+            Require(warnings == 1 && save.Enabled && File.ReadAllText(phrase.SourcePath) == saved,
+                "Declining a cross-file trigger conflict leaves the draft and original intact");
+            save.PerformClick();
+            Require(warnings == 2 && !save.Enabled && File.ReadAllText(phrase.SourcePath).Contains(":x"),
+                "An intentional duplicate needs confirmation");
+            var changed = MatchDocument.Open(root, phrase.SourcePath);
+            changed.SaveYaml(changed.Text.Replace(":x", ":neighbor"), preferences);
         }
     }
 
@@ -837,6 +1093,15 @@ matches:
             catalog = Catalog.Load(root);
             Require(catalog.Phrases.Any(phrase => phrase.Template == "Saved from the editor") &&
                 catalog.Phrases.Any(phrase => phrase.Template == "Untouched 👋"), "Save targets the exact selected match in a flow mapping");
+            var snapshot = MatchDocument.Open(root, path);
+            var entry = snapshot.Phrases.Single(phrase => phrase.Template == "Saved from the editor");
+            string external = snapshot.Text + "# external save\n";
+            File.WriteAllText(path + ".replacement", external);
+            File.Replace(path + ".replacement", path, null);
+            bool conflict = false;
+            try { snapshot.SaveScalar(entry.SourceIndex, snapshot.Text.Replace(entry.Template, "local"), false, "local", null); }
+            catch (IOException) { conflict = true; }
+            Require(conflict && File.ReadAllText(path) == external, "A replacement after reading the working copy wins over a stale save");
         }
         finally { File.Delete(path); }
     }
@@ -966,7 +1231,7 @@ matches:
             dispatcher.CreateControl();
             dispatcher.BeginInvoke((Action)(() =>
             {
-                try { CheckPickerWindow(root, settingsPath); CheckEditorLifecycle(root); CheckDeepNavigation(root); }
+                try { CheckPickerWindow(root, settingsPath); CheckPickerLayout(root, settingsPath); CheckEditorLifecycle(root); CheckDeepNavigation(root); }
                 catch (Exception error) { failure = error; }
                 finally { Application.ExitThread(); }
             }));
@@ -975,6 +1240,104 @@ matches:
         }
         if (failure != null) ExceptionDispatchInfo.Capture(failure).Throw();
     }
+
+    static void CheckPickerLayout(string root, string settingsPath)
+    {
+        Action noop = () => { };
+        bool configured = false, chosen = false;
+        MatchPhrase source = null;
+        Rectangle normal;
+        int distance, treeWidth;
+        var prefs = new TrayPreferences(settingsPath);
+        using (var session = new CatalogSession(root))
+        using (var colors = new PhraseColors(prefs))
+        {
+            session.Start();
+            WaitForPicker(() => !session.Loading);
+            using (var picker = new PickerForm(session, colors, prefs, new PhraseActions(), () => chosen = true,
+                (p, caret) => { }, p => { }, noop, () => configured = true, p => source = p))
+            {
+                picker.OpenFor(null);
+                var controls = NestedControls(picker).ToArray();
+                var tree = controls.OfType<TreeView>().Single();
+                var list = controls.OfType<ListView>().Single();
+                var crumbs = controls.OfType<LinkLabel>().Single();
+                var details = controls.OfType<Label>().Single(c => c.AccessibleName == "Phrase details");
+                var origin = controls.OfType<Label>().Single(c => c.AccessibleName == "Phrase source");
+                var panes = controls.OfType<SplitContainer>().Single(c => c.Name == "FolderSplit");
+                var browser = controls.OfType<SplitContainer>().Single(c => c.Name == "PreviewSplit");
+                var topic = tree.Nodes[0].Nodes.Cast<TreeNode>().Single(n => n.Text == "Topic");
+                tree.SelectedNode = topic;
+                Require(crumbs.Text == "Library › Topic" && details.Text.Contains("phrases"), "Selecting a folder updates the list and folder preview");
+                tree.SelectedNode = topic.Nodes[0];
+                Require(crumbs.Text == "Library › Topic › Items" && tree.SelectedNode.Text == "Items", "Deep tree navigation");
+                controls.OfType<Button>().Single(b => b.Text == "&Back").PerformClick();
+                Require(tree.SelectedNode == topic, "Back synchronizes the tree");
+                tree.SelectedNode = topic.Nodes[0];
+                int index = Enumerable.Range(0, list.VirtualListSize).Single(i => list.Items[i].Text.Contains("Café"));
+                list.SelectedIndices.Clear();
+                list.SelectedIndices.Add(index);
+                Require(details.Text.Contains(":a") && details.Text.Contains(":b") && origin.Text.Contains("test.yaml") &&
+                    origin.Text.Contains("line "), "Preview shows both triggers and the source location");
+                controls.OfType<Button>().Single(b => b.Text == "Settings…").PerformClick();
+                var edit = controls.OfType<Button>().Single(b => b.Text.StartsWith("&Edit"));
+                edit.PerformClick();
+                MenuItem(edit.ContextMenuStrip.Items, "Open source YAML…").PerformClick();
+                edit.ContextMenuStrip.Close();
+                Require(configured && source != null && source.Label == "Café", "Settings and source actions reach their handlers");
+                var more = controls.OfType<Button>().Single(b => b.Text.StartsWith("More"));
+                more.PerformClick();
+                MenuItem(more.ContextMenuStrip.Items, "Match folder…").PerformClick();
+                more.ContextMenuStrip.Close();
+                Require(chosen, "More opens the match folder chooser");
+                session.Reload();
+                WaitForPicker(() => !session.Loading);
+                Require(tree.SelectedNode.Text == "Items" && tree.SelectedNode.Tag == session.Current.Root.Children["Topic"].Children["Items"],
+                    "Tree selection rebinds to the refreshed catalog");
+                picker.Size = picker.MinimumSize;
+                Require(list.Width > 100 && controls.OfType<TextBox>().Single(b => b.AccessibleName == "Search phrases").Width > 60 &&
+                    controls.OfType<Button>().All(b => !b.Visible || b.Right <= b.Parent.ClientSize.Width),
+                    "Primary controls remain usable at the minimum size");
+                picker.Size = new Size(950, 510);
+                panes.SplitterDistance = 181;
+                browser.SplitterDistance = 298;
+                normal = picker.Bounds;
+                distance = browser.SplitterDistance;
+                treeWidth = panes.SplitterDistance;
+                picker.Hide();
+            }
+            var restored = new TrayPreferences(settingsPath);
+            using (var picker = new PickerForm(session, colors, restored, new PhraseActions(), noop, (p, caret) => { }))
+            {
+                picker.OpenFor(null);
+                var controls = NestedControls(picker).ToArray();
+                var panes = controls.OfType<SplitContainer>().Single(c => c.Name == "FolderSplit");
+                var browser = controls.OfType<SplitContainer>().Single(c => c.Name == "PreviewSplit");
+                Require(picker.Bounds == normal && Math.Abs(browser.SplitterDistance - distance) <= 2 &&
+                    Math.Abs(panes.SplitterDistance - treeWidth) <= 2, "Window and both splitter positions survive reopening");
+                controls.OfType<CheckBox>().Single(c => c.Text == "&Folders").Checked = false;
+                Require(panes.Panel1Collapsed && browser.Width > 800, "Collapsing the tree releases space for phrases");
+                picker.Hide();
+            }
+            using (var picker = new PickerForm(session, colors, new TrayPreferences(settingsPath), new PhraseActions(), noop, (p, caret) => { }))
+            {
+                picker.OpenFor(null);
+                Require(!NestedControls(picker).OfType<TreeView>().Single().Visible, "Collapsed folder tree stays collapsed");
+            }
+            restored.Set(PickerForm.LayoutKey, "90000,-90000,920,540,200,5000,1,0");
+            using (var picker = new PickerForm(session, colors, new TrayPreferences(settingsPath), new PhraseActions(), noop, (p, caret) => { }))
+            {
+                picker.OpenFor(null);
+                Require(Screen.FromControl(picker).WorkingArea.Contains(picker.Bounds), "Off-screen saved bounds return to a visible monitor");
+            }
+            int[] ignored;
+            Require(!PickerForm.TryReadLayout("broken", out ignored) &&
+                !PickerForm.TryReadLayout("0,0,800,400,20,11000,0,0", out ignored), "Malformed layout preferences are ignored");
+        }
+    }
+
+    [DllImport("user32")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32")] static extern bool ShowWindow(IntPtr window, int command);
 
     static void CheckPickerWindow(string root, string settingsPath)
     {
@@ -990,12 +1353,17 @@ matches:
         {
             picker.ShowInTaskbar = false;
             picker.OpenFor(null);
+            Require(IsWindowVisible(picker.Handle), "The picker window is visible on first open");
+            ShowWindow(picker.Handle, 0); // SW_HIDE, without calling Form.Hide().
+            Require(!IsWindowVisible(picker.Handle), "The native picker window is hidden");
+            picker.OpenFor(null);
+            Require(IsWindowVisible(picker.Handle), "Reopening recovers a hidden native picker window");
             session.Start();
             var layout = (TableLayoutPanel)picker.Controls[0];
-            var search = (TextBox)((TableLayoutPanel)layout.GetControlFromPosition(0, 0)).GetControlFromPosition(1, 0);
-            var browser = (SplitContainer)layout.GetControlFromPosition(0, 2);
+            var search = NestedControls(picker).OfType<TextBox>().Single(box => box.AccessibleName == "Search phrases");
+            var browser = NestedControls(picker).OfType<SplitContainer>().Single(split => split.Name == "PreviewSplit");
             var list = (ListView)browser.Panel1.Controls[0];
-            var preview = (TextBox)((TableLayoutPanel)browser.Panel2.Controls[0]).GetControlFromPosition(0, 1);
+            var preview = NestedControls(picker).OfType<TextBox>().Single(box => box.AccessibleName == "Phrase preview");
             var mouseClick = typeof(Control).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance |
                 System.Reflection.BindingFlags.NonPublic);
             WaitForPicker(() => !session.Loading && list.VirtualListSize != 0);
@@ -1005,19 +1373,22 @@ matches:
             Require(rootRows.Any(item => item.Text == "›  Topic") &&
                 rootRows.All(item => item.SubItems.Count == 2 && item.Text.StartsWith("›  ")),
                 "The library shows immediate folders with the required virtual list columns");
+            var buttons = (TableLayoutPanel)layout.GetControlFromPosition(0, 4);
+            var pin = buttons.Controls.OfType<Button>().Single(button => button.Text == "Pi&n");
+            var edit = buttons.Controls.OfType<Button>().Single(button => button.Text.StartsWith("&Edit"));
+            var organization = buttons.Controls.OfType<CheckBox>().Single();
+            Require(!NestedControls(picker).OfType<Button>().Single(button => button.Text == "Move up").Visible && !organization.Checked, "Reorder controls start hidden");
+            organization.Checked = true;
             var organize = (TableLayoutPanel)layout.GetControlFromPosition(0, 3);
             var moveUp = (Button)organize.GetControlFromPosition(0, 0);
             var moveDown = (Button)organize.GetControlFromPosition(1, 0);
             var divider = (Button)organize.GetControlFromPosition(2, 0);
             var hint = (Label)organize.GetControlFromPosition(3, 0);
-            var buttons = (FlowLayoutPanel)layout.GetControlFromPosition(0, 4);
-            var pin = buttons.Controls.OfType<Button>().Single(button => button.Text == "Pi&n");
-            var editMatch = buttons.Controls.OfType<Button>().Single(button => button.Text.Replace("&", "") == "Espanso entry…");
             var topic = session.Current.Root.Children["Topic"];
             int topicIndex = rootRows.Single(item => item.Text == "›  Topic").Index;
             list.SelectedIndices.Clear();
             list.SelectedIndices.Add(topicIndex);
-            Require(editMatch.Visible && !editMatch.Enabled, "The Espanso entry button is visible and disabled on folders");
+            Require(edit.Visible && !edit.Enabled, "The Edit menu is disabled on folders");
             MoveSelectedToTop(list);
             Require(list.Items[0].Text == "›  Topic" &&
                 new TrayPreferences(settingsPath).OrderFor(session.Current.LibraryKey)[0] == topic.ColorKey,
@@ -1043,7 +1414,6 @@ matches:
 
             search.Text = "Date and form";
             WaitForPicker(() => list.VirtualListSize == 1 && list.Items[0].Text == "Date and form");
-            var edit = buttons.Controls.OfType<Button>().Single(button => button.Text == "&Edit text…");
             Require(!moveUp.Enabled && !moveDown.Enabled && hint.Text.Contains("Clear search"), "Search explains how to enable moves");
             Require(edit.Enabled, "A result can be edited directly after search");
             var point = preview.GetPositionFromCharIndex(4);
@@ -1053,10 +1423,14 @@ matches:
             Require(edited != null && edited.Label == "Date and form" && editCaret == 4,
                 "Clicking the preview opens the phrase editor at the clicked character");
             edit.PerformClick();
+            Require(edit.ContextMenuStrip.Visible, "Edit opens the combined actions");
+            MenuItem(edit.ContextMenuStrip.Items, "Edit text…").PerformClick();
+            edit.ContextMenuStrip.Close();
             Require(edited != null && edited.Label == "Date and form" && editCaret == 0, "Edit opens the selected result at the beginning");
-            Require(editMatch.Enabled && editMatch.Left > edit.Right, "Espanso entry is next to Edit text for a phrase");
-            editMatch.PerformClick();
-            Require(matchEditorSelection == edited, "The bottom Espanso entry button opens the selected phrase");
+            edit.PerformClick();
+            MenuItem(edit.ContextMenuStrip.Items, "Espanso entry…").PerformClick();
+            edit.ContextMenuStrip.Close();
+            Require(matchEditorSelection == edited, "The Edit menu opens the selected Espanso entry");
             matchEditorSelection = null;
             list.ContextMenuStrip.Show(list, new Point(10, 10));
             MenuItem(list.ContextMenuStrip.Items, "Espanso entry…").PerformClick();
@@ -1071,7 +1445,7 @@ matches:
             pin.PerformClick();
             WaitForPicker(() => list.Items[0].Text == "★  Date and form");
             var navigation = (TableLayoutPanel)layout.GetControlFromPosition(0, 1);
-            ((Button)navigation.GetControlFromPosition(1, 0)).PerformClick();
+            ((Button)navigation.GetControlFromPosition(4, 0)).PerformClick();
             Require(list.VirtualListSize == 2 && list.Items[0].Text == "›  Topic" && list.Items[1].Text == "Date and form",
                 "Pinned shows folders and phrases in pin order");
             list.SelectedIndices.Clear();
@@ -1099,8 +1473,8 @@ matches:
                 Require(list.VirtualListSize == 3 && list.Items[1].Text.All(ch => ch == '─') && list.Items[1].Text.Length > 0,
                     "Adding a separator from the tray updates the pinned list");
                 var savedPins = new TrayPreferences(settingsPath).OrderFor(TrayPreferences.PinnedScope);
-                Require(PickerRow.PinnedRows(catalog, savedPins, "").ElementAt(1).IsSeparator &&
-                    PickerRow.PinnedRows(catalog, savedPins, "Date").Count == 1, "Pinned separator persists and search omits dividers");
+                Require(PickerRow.SavedRows(catalog, savedPins, "").ElementAt(1).IsSeparator &&
+                    PickerRow.SavedRows(catalog, savedPins, "Date").Count == 1, "Pinned separator persists and search omits dividers");
                 menu.Prepare(catalog, "");
                 Require(menu.Items[1] is ToolStripSeparator && menu.Items[2].Text == "★  Topic", "Tray shows the saved divider between direct pins");
                 var folderShortcut = (ToolStripMenuItem)menu.Items[2];
@@ -1142,7 +1516,7 @@ matches:
                 var direct = (ToolStripMenuItem)menu.Items[0];
                 MenuItem(menu.ShowItemMenu(direct, new Point(10, 10)).Items, "Open containing folder").PerformClick();
                 Require(list.Items[list.SelectedIndices[0]].Text.Contains("Date and form") && list.VirtualListSize > 1 &&
-                    ((LinkLabel)navigation.GetControlFromPosition(0, 1)).Text == "Library › Topic › Items", "Tray opens the phrase selected in its full folder path");
+                    ((LinkLabel)navigation.GetControlFromPosition(2, 0)).Text == "Library › Topic › Items", "Tray opens the phrase selected in its full folder path");
                 search.Text = "Date and form";
                 WaitForPicker(() => list.VirtualListSize == 1 && list.Items[0].SubItems[1].Text == "Items");
                 var itemMenu = list.ContextMenuStrip;
@@ -1153,7 +1527,7 @@ matches:
                     "Open containing folder clears even a search within the current folder");
             }
 
-            ((Button)navigation.GetControlFromPosition(0, 0)).PerformClick();
+            ((Button)navigation.GetControlFromPosition(3, 0)).PerformClick();
             int supportIndex = Enumerable.Range(0, list.VirtualListSize).Single(index => list.Items[index].Text == "›  Support");
             list.SelectedIndices.Clear();
             list.SelectedIndices.Add(supportIndex);
@@ -1387,11 +1761,11 @@ matches:
                 MenuItem(actions.Items, "Open in picker").PerformClick();
                 actions.Close();
                 var layout = (TableLayoutPanel)picker.Controls[0];
-                var search = (TextBox)((TableLayoutPanel)layout.GetControlFromPosition(0, 0)).GetControlFromPosition(1, 0);
-                var list = (ListView)((SplitContainer)layout.GetControlFromPosition(0, 2)).Panel1.Controls[0];
+                var search = NestedControls(picker).OfType<TextBox>().Single(box => box.AccessibleName == "Search phrases");
+                var list = NestedControls(picker).OfType<ListView>().Single();
                 var nav = (TableLayoutPanel)layout.GetControlFromPosition(0, 1);
-                var crumbs = (LinkLabel)nav.GetControlFromPosition(0, 1);
-                var back = (Button)nav.GetControlFromPosition(3, 0);
+                var crumbs = (LinkLabel)nav.GetControlFromPosition(2, 0);
+                var back = (Button)nav.GetControlFromPosition(0, 0);
                 Require(search.Focused && crumbs.Text.EndsWith("Backup › Examples"), "Folder search opens at the selected location with typing focus");
                 search.Text = "Step";
                 WaitForPicker(() => list.VirtualListSize == 80);
@@ -1415,7 +1789,7 @@ matches:
                 search.Text = "Step";
                 WaitForPicker(() => list.VirtualListSize == 80);
                 Require(list.Items[0].SubItems[1].Text.Contains("Backup"), "Search includes descendants and excludes the sibling branch");
-                ((Button)nav.GetControlFromPosition(1, 0)).PerformClick();
+                ((Button)nav.GetControlFromPosition(4, 0)).PerformClick();
                 picker.OpenContainingFolder(duplicatePins[0], null);
                 back.PerformClick();
                 WaitForPicker(() => crumbs.Text == "Pinned" && list.VirtualListSize == 3);

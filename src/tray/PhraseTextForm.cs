@@ -1,6 +1,8 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using YamlDotNet.Core;
 
@@ -9,9 +11,11 @@ internal sealed class PhraseTextForm : Form
     readonly RichTextBox body;
     readonly Button save;
     string savedText;
+    bool pasting;
     PhraseSource source;
 
-    internal PhraseTextForm(MatchPhrase phrase, int caret, Action<MatchPhrase> openYaml, Action saved, TrayPreferences preferences = null)
+    internal PhraseTextForm(MatchPhrase phrase, int caret, Action<MatchPhrase> openYaml, Action saved, TrayPreferences preferences = null,
+        Func<MatchPhrase, Control, Task<PhraseActionResult>> pasteCopy = null)
     {
         Text = phrase.Label + " — Working copy";
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -33,13 +37,16 @@ internal sealed class PhraseTextForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.Controls.Add(body, 0, 0);
 
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false,
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true,
             FlowDirection = FlowDirection.RightToLeft };
         var close = new Button { Text = "Close", AutoSize = true };
         var copy = new Button { Text = "&Copy selection", AutoSize = true, Enabled = false };
         var yaml = new Button { Text = "Open source &YAML", AutoSize = true, Enabled = !String.IsNullOrEmpty(phrase.SourcePath) };
         save = new Button { Text = "&Save", AutoSize = true, Enabled = false };
+        var paste = new Button { Text = "&Paste working copy", AutoSize = true, Visible = pasteCopy != null,
+            Enabled = phrase.Unavailable == null && body.TextLength > 0 };
         buttons.Controls.Add(close);
+        buttons.Controls.Add(paste);
         buttons.Controls.Add(copy);
         buttons.Controls.Add(yaml);
         buttons.Controls.Add(save);
@@ -53,9 +60,33 @@ internal sealed class PhraseTextForm : Form
         savedText = body.Text;
         close.Click += (s, e) => Close();
         copy.Click += (s, e) => body.Copy();
+        paste.Click += async (s, e) =>
+        {
+            if (pasting || pasteCopy == null) return;
+            pasting = true;
+            buttons.Enabled = false;
+            body.ReadOnly = true;
+            try
+            {
+                var result = await pasteCopy(phrase.WorkingCopy(body.Text), this);
+                if (result == PhraseActionResult.CopiedInstead)
+                    status.Text = PhraseActions.CopyFallback;
+                else if (result == PhraseActionResult.Completed)
+                    status.Text = "Pasted the working copy without saving.";
+            }
+            catch (ExternalException error) { status.Text = error.Message; }
+            catch (InvalidOperationException error) { status.Text = error.Message; }
+            finally
+            {
+                pasting = false;
+                body.ReadOnly = false;
+                buttons.Enabled = true;
+            }
+        };
         yaml.Click += (s, e) => openYaml(phrase);
         body.TextChanged += (s, e) =>
         {
+            paste.Enabled = phrase.Unavailable == null && body.TextLength > 0;
             save.Enabled = source != null && body.Text != savedText;
             if (source != null) status.Text = "";
         };
@@ -103,6 +134,7 @@ internal sealed class PhraseTextForm : Form
 
     internal bool ConfirmClose()
     {
+        if (pasting) return false;
         if (body.Text == savedText) return true;
         using (var prompt = new Form { Text = "Unsaved changes", Font = Font, AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink, FormBorderStyle = FormBorderStyle.FixedDialog,

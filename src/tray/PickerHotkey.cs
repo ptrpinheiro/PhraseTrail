@@ -35,9 +35,31 @@ internal sealed class PickerHotkey : NativeWindow, IDisposable
 
     internal static bool IsValid(Keys combination)
     {
-        return (combination & ModifierMask) != Keys.None &&
-            (combination & ~(ModifierMask | Keys.KeyCode)) == Keys.None &&
-            Array.IndexOf(PrimaryKeys, combination & Keys.KeyCode) >= 0;
+        return combination == Keys.None || ValidationError(combination) == null;
+    }
+
+    internal static string ValidationError(Keys combination)
+    {
+        Keys key = combination & Keys.KeyCode;
+        Keys modifiers = combination & ModifierMask;
+        if (modifiers == Keys.None || (combination & ~(ModifierMask | Keys.KeyCode)) != Keys.None ||
+            Array.IndexOf(PrimaryKeys, key) < 0)
+            return "Select at least one modifier and a key.";
+        if (combination == (Keys.Control | Keys.V))
+            return "Ctrl+V is needed to paste phrases. Choose another shortcut.";
+        if (modifiers == Keys.Shift && (key == Keys.Space || (key >= Keys.A && key <= Keys.Z) ||
+            (key >= Keys.D0 && key <= Keys.D9)))
+            return "This shortcut would interrupt typing. Add Ctrl or Alt.";
+        return null;
+    }
+
+    internal static bool NeedsWarning(Keys combination)
+    {
+        Keys key = combination & Keys.KeyCode;
+        return ((combination & ModifierMask) == Keys.Control && key >= Keys.A && key <= Keys.Z) ||
+            combination == (Keys.Alt | Keys.F4) || combination == (Keys.Alt | Keys.Space) ||
+            combination == (Keys.Shift | Keys.Insert) || combination == (Keys.Shift | Keys.Delete) ||
+            combination == (Keys.Control | Keys.Insert);
     }
 
     static uint Modifiers(Keys combination)
@@ -52,7 +74,15 @@ internal sealed class PickerHotkey : NativeWindow, IDisposable
     internal bool TryChange(Keys combination, Action save)
     {
         if (!IsValid(combination)) throw new ArgumentOutOfRangeException("combination");
-        if (Registered && Combination == combination) return true;
+        if (Combination == combination && (Registered || combination == Keys.None)) return true;
+        if (combination == Keys.None)
+        {
+            save();
+            if (Registered) UnregisterHotKey(Handle, activeId);
+            activeId = 0;
+            Combination = Keys.None;
+            return true;
+        }
 
         // Keep the old registration until both the replacement and its settings are ready.
         int nextId = activeId == 1 ? 2 : 1;

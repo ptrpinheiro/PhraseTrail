@@ -37,13 +37,23 @@ internal sealed class TrayHelpForm : Form
                 "Clear it to stop automatic startup. If Windows has disabled the app, check Windows Settings > Apps > Startup. " +
                 "If you move PhraseTrail, launch it from its new location and turn the option off and back on.");
             AddSection(guide, heading, "Change the keyboard shortcut",
-                "Open Settings from the phrases menu. Pick Ctrl, Alt or Shift and a key, " +
-                "then click Apply shortcut. Use default selects Ctrl+Alt+Space. Click Apply shortcut to save it.");
+                "Open Settings from the phrases menu. Choose a key combination or clear Enable global shortcut. " +
+                "Use default selects Ctrl+Alt+Space. Click Apply shortcut to save your choice.");
             AddSection(guide, heading, "Find and use phrases",
                 "Click where you want the phrase, then open the picker. Browse a folder or type in the search box. " +
                 "Select a phrase and press Enter to paste or Ctrl+Enter to copy. Click the preview to open the working copy, " +
-                "then select the text you want to copy. Right-click an entry to rename it or open its source in File Explorer. " +
-                "Use the phrases menu to browse folders, choose a match folder, reload phrases or exit.");
+                "then choose Paste working copy to use your edits as plain text without saving. " +
+                "Right-click an entry to rename it or open its source in File Explorer.");
+            AddSection(guide, heading, "Arrange the picker",
+                "Use Folders to show or hide the folder tree. Drag either divider to resize the panes. " +
+                "PhraseTrail remembers the window and pane sizes. Choose Organize to move entries or add separators. " +
+                "Edit opens the working copy, Espanso entry or source YAML. More lets you reload or choose a match folder.");
+            AddSection(guide, heading, "Recent phrases",
+                "Recent shows the last 20 phrases copied or pasted from this library. Only identifiers are saved. " +
+                "Choose Recently used > Clear recent history from the tray menu to clear the list.");
+            AddSection(guide, heading, "Create a phrase from copied text",
+                "Choose New from clipboard, then select an existing YAML file or enter a new filename in the match folder. " +
+                "Review the text, enter a label and choose Save to add the phrase.");
         }
         guide.Select(0, 0);
         guide.ScrollToCaret();

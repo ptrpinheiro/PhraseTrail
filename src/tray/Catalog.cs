@@ -116,6 +116,7 @@ internal sealed class Catalog
             folder = next;
         }
         phrase.Category = folder;
+        phrase.LibraryKey = LibraryKey;
         folder.Phrases.Add(phrase);
     }
 
@@ -124,14 +125,18 @@ internal sealed class Catalog
         string[] words = query.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
         if (folder.Length == 0 && words.Length == 0) return Phrases;
         string prefix = folder.Length == 0 ? "" : folder + Path.DirectorySeparatorChar;
-        var shown = new List<MatchPhrase>();
+        query = query.Trim();
+        var ranked = new List<MatchPhrase>[8];
         foreach (var phrase in Phrases)
         {
             if (prefix.Length > 0 && !phrase.Folder.Equals(folder, StringComparison.OrdinalIgnoreCase) &&
                 !phrase.Folder.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-            if (phrase.Matches(words, additionalKeyword == null ? "" : additionalKeyword(phrase))) shown.Add(phrase);
+            int rank = phrase.SearchRank(query, words, additionalKeyword == null ? "" : additionalKeyword(phrase));
+            if (rank < 0) continue;
+            if (ranked[rank] == null) ranked[rank] = new List<MatchPhrase>();
+            ranked[rank].Add(phrase);
         }
-        return shown;
+        return ranked.Where(group => group != null).SelectMany(group => group).ToList();
     }
 
     internal IEnumerable<string> YamlFiles(string folder, bool includePrivate = false)
@@ -252,11 +257,12 @@ internal sealed class Catalog
                             replace.Style == ScalarStyle.Literal || replace.Style == ScalarStyle.Folded);
                     }
                 }
+                if (phrase.EditableSource != null) phrase.EditableSource.EntryIndex = phrase.SourceIndex;
+                if (phrase.RenameSource != null) phrase.RenameSource.EntryIndex = phrase.SourceIndex;
                 phrases.Add(phrase);
             }
         }
         AssignColorKeys(filename, phrases);
-        PhraseSource.BindFileKeys(phrases);
         return phrases;
     }
 
@@ -386,8 +392,10 @@ internal sealed class Catalog
         string html = Scalar(row, "html");
         string form = Scalar(row, "form");
         string display = html == null ? replace ?? form ?? Scalar(row, "markdown") : PlainHtml(html);
-        string[] triggers = Items(Get(row, "triggers")).Concat(new[] { Scalar(row, "trigger"), Scalar(row, "regex") })
+        string[] typed = Items(Get(row, "triggers")).Concat(new[] { Scalar(row, "trigger") })
             .Where(s => !String.IsNullOrWhiteSpace(s)).ToArray();
+        string regex = Scalar(row, "regex");
+        string[] triggers = String.IsNullOrWhiteSpace(regex) ? typed : typed.Concat(new[] { regex }).ToArray();
         string originalLabel = Scalar(row, "label");
         string label = originalLabel;
         if (String.IsNullOrWhiteSpace(label))
@@ -399,7 +407,7 @@ internal sealed class Catalog
         var phrase = new MatchPhrase {
             Label = label, File = file, Folder = folder, PickerColor = color, Template = display ?? "",
             Html = html, Interpolate = !String.Equals(Scalar(row, "interpolate"), "false", StringComparison.OrdinalIgnoreCase),
-            Keywords = new[] {label, folder, file, display ?? ""}.Concat(triggers).Concat(Items(Get(row, "search_terms"))).ToArray(),
+            Triggers = triggers, TypedTriggers = typed, Keywords = Items(Get(row, "search_terms")).ToArray(), SearchText = display ?? "",
             ColorKey = KeyPart(folder.ToUpperInvariant()) +
                 KeyPart(triggers.Length == 0 ? label : originalLabel ?? "") +
                 String.Concat(triggers.OrderBy(trigger => trigger, StringComparer.Ordinal).Select(KeyPart))
